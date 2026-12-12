@@ -69,8 +69,32 @@ public class GeMoOracle {
 
         List<String> problems = new ArrayList<>();
 
-        // (1) soundness
+        // (3) subset
+        int notInO = 0;
+        if (subset) {
+            Set<OWLAxiom> oAx = new HashSet<>();
+            for (OWLAxiom a : ont.getLogicalAxioms(Imports.INCLUDED)) oAx.add(a.getAxiomWithoutAnnotations());
+            for (OWLAxiom ax : res.getLogicalAxioms())
+                if (!oAx.contains(ax.getAxiomWithoutAnnotations())) {
+                    notInO++;
+                    if (problems.size() < 10) problems.add("NOT_IN_O: " + ax);
+                }
+        }
+
+        // inconsistent inputs: HermiT answers no entailment query for them. If O is inconsistent,
+        // soundness is trivial and the result must be inconsistent too (O entails the
+        // Sigma-axiom owl:Thing SubClassOf owl:Nothing); a consistent O with an inconsistent
+        // result is unsound.
         OWLReasoner rO = new ReasonerFactory().createReasoner(ont);
+        boolean resConsistent = new ReasonerFactory().createReasoner(res).isConsistent();
+        if (!rO.isConsistent()) {
+            int lost = resConsistent ? 1 : 0;
+            if (lost > 0) problems.add("SAMPLED_SIGMA_ENTAILMENT_LOST: SubClassOf(owl:Thing owl:Nothing) (O is inconsistent)");
+            emit(0, 0, lost, 1, notInO, "inconsistent_O", -1, res.getLogicalAxiomCount(), problems);
+            return;
+        }
+
+        // (1) soundness
         int unsound = 0;
         for (OWLAxiom ax : res.getLogicalAxioms()) {
             if (!rO.isEntailed(ax)) {
@@ -78,17 +102,9 @@ public class GeMoOracle {
                 if (problems.size() < 10) problems.add("NOT_ENTAILED_BY_O: " + ax);
             }
         }
-
-        // (3) subset
-        int notInO = 0;
-        if (subset) {
-            Set<OWLAxiom> oAx = new HashSet<>();
-            for (OWLAxiom a : ont.getLogicalAxioms()) oAx.add(a.getAxiomWithoutAnnotations());
-            for (OWLAxiom ax : res.getLogicalAxioms())
-                if (!oAx.contains(ax.getAxiomWithoutAnnotations())) {
-                    notInO++;
-                    if (problems.size() < 10) problems.add("NOT_IN_O: " + ax);
-                }
+        if (!resConsistent) {  // an inconsistent result entails everything: nothing can be lost
+            emit(unsound, 0, 0, 0, notInO, "inconsistent_result", -1, res.getLogicalAxiomCount(), problems);
+            return;
         }
 
         // (2) completeness w.r.t. LETHE's uniform interpolant
@@ -165,6 +181,12 @@ public class GeMoOracle {
                 }
         }
 
+        emit(unsound, missing, sampledMissing, sampledChecked, notInO, uiStatus, uiSize,
+             res.getLogicalAxiomCount(), problems);
+    }
+
+    static void emit(int unsound, int missing, int sampledMissing, int sampledChecked, int notInO,
+                     String uiStatus, int uiSize, int resultSize, List<String> problems) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"unsound\":").append(unsound)
           .append(",\"missing\":").append(missing)
@@ -173,7 +195,7 @@ public class GeMoOracle {
           .append(",\"not_in_O\":").append(notInO)
           .append(",\"ui_status\":\"").append(uiStatus).append("\"")
           .append(",\"ui_size\":").append(uiSize)
-          .append(",\"result_size\":").append(res.getLogicalAxiomCount())
+          .append(",\"result_size\":").append(resultSize)
           .append(",\"problems\":[");
         for (int i = 0; i < problems.size(); i++) {
             if (i > 0) sb.append(",");
