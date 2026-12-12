@@ -346,10 +346,6 @@ public final class GemoPanel extends JPanel {
             message("No active ontology.");
             return;
         }
-        if (concepts.isEmpty() && roles.isEmpty()) {
-            message("The signature is empty: add concept and/or role names first.");
-            return;
-        }
         GemoSettings s = settings();
         try {
             s.validate();
@@ -357,6 +353,9 @@ public final class GemoPanel extends JPanel {
             message(e.getMessage());
             return;
         }
+        // the ontology as it is now, copied on the event dispatch thread (where Protégé edits it):
+        // the background export must not see edits made while it runs
+        List<OWLAxiom> axioms = GemoJob.snapshot(ont);
         savePreferences();
         log.setText("");
         gmStarTab.clear();
@@ -366,7 +365,12 @@ public final class GemoPanel extends JPanel {
         runButton.setEnabled(false);
         cancelButton.setEnabled(true);
         status.setText("Running GeMo...");
-        worker = new Worker(ont, s, list(concepts), list(roles));
+        if (concepts.isEmpty() && roles.isEmpty()) {
+            // valid: the module then preserves only owl:Thing SubClassOf owl:Nothing (inconsistency)
+            log.append("[plugin] The signature is empty: the module only preserves the inconsistency of the"
+                    + " ontology (owl:Thing SubClassOf owl:Nothing), if it is inconsistent.\n");
+        }
+        worker = new Worker(axioms, s, list(concepts), list(roles));
         worker.execute();
     }
 
@@ -399,14 +403,14 @@ public final class GemoPanel extends JPanel {
 
     private final class Worker extends SwingWorker<GemoJob.GemoResult, String> {
         final GemoJob job;
-        final OWLOntology ontology;
+        final List<OWLAxiom> axioms;
         final Collection<String> c;
         final Collection<String> r;
         Path workDir;
 
-        Worker(OWLOntology ontology, GemoSettings s, Collection<String> c, Collection<String> r) {
+        Worker(List<OWLAxiom> axioms, GemoSettings s, Collection<String> c, Collection<String> r) {
             this.job = new GemoJob(s);
-            this.ontology = ontology;
+            this.axioms = axioms;
             this.c = c;
             this.r = r;
         }
@@ -414,7 +418,7 @@ public final class GemoPanel extends JPanel {
         @Override
         protected GemoJob.GemoResult doInBackground() throws Exception {
             workDir = Files.createTempDirectory("gemo-protege-");
-            return job.run(ontology, c, r, workDir, this::publish);
+            return job.run(axioms, c, r, workDir, this::publish);
         }
 
         @Override

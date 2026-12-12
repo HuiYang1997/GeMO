@@ -32,6 +32,7 @@ public final class GemoSettings {
         if (python == null || python.trim().isEmpty()) {
             throw new IllegalArgumentException("Please set the Python interpreter (e.g. python3).");
         }
+        GemoCommand.splitInterpreter(python);  // rejects an unterminated quote
         if (timeoutSeconds < 0) {
             throw new IllegalArgumentException("The time limit must not be negative.");
         }

@@ -1,47 +1,52 @@
 package org.gemo.protege.core;
 
 import java.io.IOException;
-import java.io.OutputStream;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.semanticweb.owlapi.apibinding.OWLManager;
-import org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat;
 import org.semanticweb.owlapi.model.AxiomType;
 import org.semanticweb.owlapi.model.OWLAxiom;
 import org.semanticweb.owlapi.model.OWLOntology;
 import org.semanticweb.owlapi.model.OWLOntologyCreationException;
-import org.semanticweb.owlapi.model.OWLOntologyManager;
-import org.semanticweb.owlapi.model.OWLOntologyStorageException;
 
 /**
  * One GeMo run: exports the ontology (imports closure, logical axioms exactly as they are, with
  * their annotations, and declarations) to OWL functional syntax, writes the signature file, runs
  * {@code python -m gemo} and collects the result files.
  *
- * <p>A job runs at most once. It ends either completed or cancelled: {@link #cancel()} is accepted
- * only while the job has not completed, and once accepted the job returns a cancelled result
- * (never results), however far the run had progressed.
+ * <p>A job runs at most once. It ends exactly once, completed (with a result), failed (with an
+ * exception) or cancelled: {@link #cancel()} is accepted only while the job has not ended, and
+ * once accepted the job returns a cancelled result (never results, never an exception), however
+ * far the run had progressed.
  */
 public final class GemoJob {
 
     private static final int ACTIVE = 0;
     private static final int CANCELLED = 1;
     private static final int COMPLETED = 2;
+    private static final int FAILED = 3;
 
     private final GemoSettings settings;
     private volatile ProcessRunner runner;
-    /** ACTIVE until the single transition to CANCELLED ({@link #cancel()}) or COMPLETED (end of a run). */
+    /**
+     * ACTIVE until the single transition to CANCELLED ({@link #cancel()}), COMPLETED (a result) or
+     * FAILED (an exception) ({@link #terminate}).
+     */
     private final AtomicInteger state = new AtomicInteger(ACTIVE);
     private final AtomicBoolean started = new AtomicBoolean();
 
@@ -50,55 +55,96 @@ public final class GemoJob {
     }
 
     /**
-     * Export of the logical content of {@code ontology}'s imports closure: its logical axioms
-     * unchanged (annotations included, so that the deductive module can consist of the axioms
-     * exactly as they occur in the ontology) and its declarations.
+     * The logical content of {@code ontology}'s imports closure: its logical axioms unchanged
+     * (annotations included, so that the deductive module can consist of the axioms exactly as
+     * they occur in the ontology) and its declarations. The list is a copy (OWL API axioms are
+     * immutable): take it on the thread that edits the ontology (Protégé's event dispatch thread),
+     * so that it is one version of the ontology, and export it in the background.
      */
-    public static void exportOntology(OWLOntology ontology, Path target)
-            throws OWLOntologyCreationException, OWLOntologyStorageException, IOException {
-        OWLOntologyManager man = OWLManager.createOWLOntologyManager();
-        OWLOntology copy = man.createOntology();
+    public static List<OWLAxiom> snapshot(OWLOntology ontology) {
         Set<OWLAxiom> axioms = new HashSet<>();
         for (OWLOntology o : ontology.getImportsClosure()) {
             axioms.addAll(o.getLogicalAxioms());
             axioms.addAll(o.getAxioms(AxiomType.DECLARATION));
         }
-        man.addAxioms(copy, axioms);
-        try (OutputStream out = Files.newOutputStream(target)) {
-            man.saveOntology(copy, new FunctionalSyntaxDocumentFormat(), out);
+        return Collections.unmodifiableList(new ArrayList<>(axioms));
+    }
+
+    /** Exports {@link #snapshot} of {@code ontology} ({@link #exportAxioms}). */
+    public static void exportOntology(OWLOntology ontology, Path target) throws IOException {
+        exportAxioms(snapshot(ontology), target);
+    }
+
+    /**
+     * Writes the axioms as an anonymous ontology in OWL functional syntax that parses back to
+     * exactly these axioms ({@link RoundTripRenderer}): one axiom per line, IRIs written in full,
+     * and none of the comments that {@code saveOntology} adds ("# Class: IRI", which an IRI with a
+     * line break turns into OWL text).
+     */
+    public static void exportAxioms(Collection<? extends OWLAxiom> axioms, Path target) throws IOException {
+        List<OWLAxiom> sorted = new ArrayList<>(axioms);
+        Collections.sort(sorted);
+        OWLOntology empty;
+        try {
+            empty = OWLManager.createOWLOntologyManager().createOntology();
+        } catch (OWLOntologyCreationException e) {
+            throw new IOException(e);
+        }
+        try (Writer w = Files.newBufferedWriter(target, StandardCharsets.UTF_8)) {
+            w.write("Ontology(\n");
+            RoundTripRenderer renderer = new RoundTripRenderer(empty, w);
+            for (OWLAxiom ax : sorted) {
+                ax.accept(renderer);
+                w.write("\n");
+            }
+            w.write(")\n");
         }
     }
 
     /**
-     * Runs GeMo. {@code workDir} must exist; the job creates its inputs and outputs in a new
-     * private directory inside it.
+     * Runs GeMo on the ontology as it is now ({@link #snapshot}); the caller must make sure that
+     * it does not change meanwhile. {@code workDir} must exist; the job creates its inputs and
+     * outputs in a new private directory inside it.
      */
     public GemoResult run(OWLOntology ontology, Collection<String> concepts, Collection<String> roles,
             Path workDir, ProcessRunner.LineListener log) throws Exception {
+        return run(snapshot(ontology), concepts, roles, workDir, log);
+    }
+
+    /**
+     * Runs GeMo on the ontology that consists of {@code axioms} (e.g. a {@link #snapshot}).
+     * {@code workDir} must exist; the job creates its inputs and outputs in a new private
+     * directory inside it.
+     */
+    public GemoResult run(Collection<? extends OWLAxiom> axioms, Collection<String> concepts,
+            Collection<String> roles, Path workDir, ProcessRunner.LineListener log) throws Exception {
         start();
-        settings.validate();
-        Path dir = Files.createTempDirectory(workDir.toAbsolutePath().normalize(), "gemo-job-");
-        Path ont = dir.resolve("ontology.owl");
-        Path sig = dir.resolve("signature.txt");
-        Path out = Files.createDirectories(dir.resolve("out"));
-        if (state.get() == CANCELLED) {
-            return GemoResult.cancelledBeforeStart();
-        }
-        log.onLine("[plugin] exporting the active ontology to " + ont);
-        exportOntology(ontology, ont);
-        Files.write(sig, SignatureFile.render(concepts, roles).getBytes(StandardCharsets.UTF_8));
-        return execute(ont, sig, out, log);
+        return terminate(() -> {
+            settings.validate();
+            Path dir = Files.createTempDirectory(workDir.toRealPath(), "gemo-job-");
+            Path ont = dir.resolve("ontology.owl");
+            Path sig = dir.resolve("signature.txt");
+            Path out = Files.createDirectories(dir.resolve("out"));
+            if (state.get() == CANCELLED) {
+                return GemoResult.cancelledBeforeStart();
+            }
+            log.onLine("[plugin] exporting the active ontology to " + ont);
+            exportAxioms(axioms, ont);
+            Files.write(sig, SignatureFile.render(concepts, roles).getBytes(StandardCharsets.UTF_8));
+            return execute(ont, sig, out, log);
+        });
     }
 
     /**
      * Runs GeMo on files that already exist (used by tests and by {@link #run}). The results are
      * written to a new private directory inside {@code outDir} ({@link GemoResult#outputDir}); no
      * file that the job did not create is deleted or overwritten, so concurrent jobs may share
-     * {@code outDir}. Relative paths are resolved against the current directory of this JVM.
+     * {@code outDir}. Relative paths are resolved against the current directory of this JVM, and
+     * through symbolic links as the file system does.
      */
     public GemoResult runFiles(Path ont, Path sig, Path outDir, ProcessRunner.LineListener log) throws Exception {
         start();
-        return execute(ont, sig, outDir, log);
+        return terminate(() -> execute(ont, sig, outDir, log));
     }
 
     private void start() {
@@ -107,19 +153,37 @@ public final class GemoJob {
         }
     }
 
+    /**
+     * Runs {@code body}, which returns either a cancelled result (the job is CANCELLED) or a
+     * result it has made final by the transition ACTIVE to COMPLETED. An exception ends the job
+     * as FAILED and is thrown, unless a cancellation was accepted before: then the result is the
+     * cancelled result that cancellation promised.
+     */
+    private GemoResult terminate(Callable<GemoResult> body) throws Exception {
+        try {
+            return body.call();
+        } catch (Throwable t) {
+            if (state.compareAndSet(ACTIVE, FAILED) || state.get() != CANCELLED) {
+                throw t;
+            }
+            return GemoResult.cancelledBeforeStart();
+        }
+    }
+
     private GemoResult execute(Path ont, Path sig, Path outDir, ProcessRunner.LineListener log) throws Exception {
         settings.validate();
         if (state.get() == CANCELLED) {
             return GemoResult.cancelledBeforeStart();
         }
-        // every path is absolute: the child process runs in another working directory
-        Path ontology = ont.toAbsolutePath().normalize();
-        Path signature = sig.toAbsolutePath().normalize();
-        Path out = Files.createTempDirectory(Files.createDirectories(outDir.toAbsolutePath().normalize()), "gemo-run-");
+        // every path is absolute, the real path of the file (the child process runs in another
+        // working directory; lexical normalisation of "link/.." would name another file)
+        Path ontology = ont.toRealPath();
+        Path signature = sig.toRealPath();
+        Path out = Files.createTempDirectory(Files.createDirectories(outDir).toRealPath(), "gemo-run-");
         List<String> cmd = GemoCommand.build(settings, ontology, signature, out);
         log.onLine("[plugin] " + String.join(" ", cmd));
         Path cwd = settings.gemoHome == null || settings.gemoHome.trim().isEmpty() ? out
-                : Path.of(settings.gemoHome.trim()).toAbsolutePath();
+                : GemoCommand.absolute(Path.of(settings.gemoHome.trim()));
         // GeMo's temporary files go to a directory of this run, removed when the run ends
         Path tmp = Files.createDirectories(out.resolve("tmp"));
         Map<String, String> env = new java.util.HashMap<>(GemoCommand.environment(settings, System.getenv()));
@@ -176,9 +240,9 @@ public final class GemoJob {
     }
 
     /**
-     * Cancels the job, unless it has already completed. Returns true if the cancellation was
-     * accepted: then the job returns a cancelled result. Returns false if the job had already
-     * completed (its result stands).
+     * Cancels the job, unless it has already ended. Returns true if the cancellation was accepted:
+     * then the job returns a cancelled result. Returns false if the job had already completed
+     * (its result stands) or failed (its exception stands).
      */
     public boolean cancel() {
         if (!state.compareAndSet(ACTIVE, CANCELLED)) {

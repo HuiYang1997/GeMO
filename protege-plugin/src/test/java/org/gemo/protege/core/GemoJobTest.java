@@ -333,6 +333,142 @@ class GemoJobTest {
         assertFalse(new String(Files.readAllBytes(target), StandardCharsets.UTF_8).contains("label A"));
     }
 
+    /** A stand-in for the Python interpreter whose gm* is a copy of the ontology it was given. */
+    private static Path echoPython(Path dir) throws Exception {
+        Path script = dir.resolve("echo-python");
+        String body = "#!/bin/sh\nont=\"$3\"; out=''; summary=''\n"
+                + "while [ $# -gt 0 ]; do case \"$1\" in\n"
+                + "  --output) out=\"$2\"; shift;; --summary) summary=\"$2\"; shift;; esac; shift; done\n"
+                + "cat \"$ont\" > \"$out\"\necho '{\"status\": \"ok\"}' > \"$summary\"\n";
+        Files.write(script, body.getBytes(StandardCharsets.UTF_8));
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
+        return script;
+    }
+
+    private static java.util.Set<OWLAxiom> parse(Path file) throws Exception {
+        return OWLManager.createOWLOntologyManager().loadOntologyFromOntologyDocument(file.toFile()).getAxioms();
+    }
+
+    @Test
+    void pathsAreResolvedLikeTheFileSystemDoesAfterASymbolicLink(@TempDir Path dir) throws Exception {
+        assumeTrue(unix());
+        // w/via -> x/sub, so w/via/.. is x (lexically it would be w)
+        Path x = Files.createDirectories(dir.resolve("x/sub"));
+        Path w = Files.createDirectories(dir.resolve("w"));
+        Files.createSymbolicLink(w.resolve("via"), x);
+        file(dir.resolve("x/o.owl"), "Ontology(SubClassOf(<urn:A> <urn:B>))\n");
+        file(w.resolve("o.owl"), "Ontology(SubClassOf(<urn:B> <urn:A>))\n");
+        file(dir.resolve("x/s.txt"), "urn:A urn:B\n\n");
+        GemoSettings s = new GemoSettings();
+        s.python = echoPython(dir).toString();
+        s.deductiveModule = false;
+        GemoJob.GemoResult r = new GemoJob(s).runFiles(w.resolve("via/../o.owl"), w.resolve("via/../s.txt"),
+                w.resolve("via/../out"), line -> { });
+        assertTrue(r.ok(), r.status());
+        assertEquals("Ontology(SubClassOf(<urn:A> <urn:B>))\n",
+                new String(Files.readAllBytes(r.gmStar), StandardCharsets.UTF_8));
+        assertEquals(dir.resolve("x/out").toRealPath(), r.outputDir.getParent());
+        assertFalse(Files.exists(w.resolve("out")));
+    }
+
+    @Test
+    void theExportParsesBackToExactlyTheAxioms(@TempDir Path dir) throws Exception {
+        OWLOntologyManager man = OWLManager.createOWLOntologyManager();
+        // a line break in an IRI (saveOntology wrote it into a comment "# Class: <IRI>", whose second
+        // line was then OWL text), and constructs with one operand, which the parser makes of
+        // ObjectIntersectionOf(B B) etc. (saveOntology wrote B, nothing, and an unparsable DisjointUnion)
+        String text = "Prefix(:=<urn:>)\nOntology(\n"
+                + "SubClassOf(:A <urn:X\nbroken>)\n"
+                + "SubClassOf(<urn:X\nbroken> :B)\n"
+                + "SubClassOf(Annotation(rdfs:comment \"a \\\"note\\\"\nwith a line break\"@en) :A"
+                + " ObjectIntersectionOf(:B :B))\n"
+                + "SubClassOf(:A ObjectSomeValuesFrom(:r ObjectUnionOf(:B ObjectIntersectionOf(:C :C))))\n"
+                + "EquivalentClasses(:A :A)\n"
+                + "DisjointUnion(:A :B :B)\n"
+                + "EquivalentObjectProperties(:r :r)\n"
+                + "DisjointObjectProperties(:r :r)\n"
+                + "SameIndividual(:i :i)\n"
+                + "DifferentIndividuals(:i :i)\n"
+                + "DataPropertyRange(:d DataIntersectionOf(xsd:integer xsd:integer))\n"
+                + "SubClassOf(:A <http://www.w3.org/2002/07/owl#a)b>)\n"
+                + "Declaration(Class(:A))\n"
+                + ")\n";
+        OWLOntology o = man.loadOntologyFromOntologyDocument(
+                new org.semanticweb.owlapi.io.StringDocumentSource(text));
+        assertEquals(12, o.getLogicalAxiomCount(), o.getLogicalAxioms().toString());
+        Path target = dir.resolve("o.owl");
+        GemoJob.exportOntology(o, target);
+        assertEquals(new java.util.HashSet<>(GemoJob.snapshot(o)), parse(target));
+        String exported = new String(Files.readAllBytes(target), StandardCharsets.UTF_8);
+        assertFalse(exported.contains("\n#") || exported.contains("owl:"), "no comments, no abbreviated IRIs");
+    }
+
+    @Test
+    void theOntologyIsTheSnapshotTakenWhenTheJobWasCreated(@TempDir Path dir) throws Exception {
+        assumeTrue(unix());
+        OWLOntologyManager man = OWLManager.createOWLOntologyManager();
+        OWLDataFactory df = man.getOWLDataFactory();
+        OWLOntology o = man.createOntology(IRI.create("urn:root"));
+        OWLOntology child = man.createOntology(IRI.create("urn:child"));
+        man.applyChange(new org.semanticweb.owlapi.model.AddImport(o,
+                df.getOWLImportsDeclaration(IRI.create("urn:child"))));
+        OWLClass a = df.getOWLClass(IRI.create("urn:A"));
+        OWLClass x = df.getOWLClass(IRI.create("urn:X"));
+        OWLClass b = df.getOWLClass(IRI.create("urn:B"));
+        OWLAxiom ax = df.getOWLSubClassOfAxiom(a, x);
+        man.addAxiom(o, ax);
+        List<OWLAxiom> snapshot = GemoJob.snapshot(o);
+        GemoSettings s = new GemoSettings();
+        s.python = echoPython(dir).toString();
+        s.deductiveModule = false;
+        // edits while the job runs (after the snapshot) do not reach GeMo
+        GemoJob.GemoResult r = new GemoJob(s).run(snapshot, Arrays.asList("urn:A", "urn:B"),
+                Collections.emptyList(), dir, line -> {
+                    if (line.startsWith("[plugin] exporting")) {
+                        man.removeAxiom(o, ax);
+                        man.addAxiom(child, df.getOWLSubClassOfAxiom(x, b));
+                    }
+                });
+        assertTrue(r.ok(), r.status());
+        assertEquals(Collections.singleton(ax), parse(r.gmStar));
+        org.junit.jupiter.api.Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> snapshot.add(ax));
+    }
+
+    @Test
+    void aFailedLaunchEndsTheJob(@TempDir Path dir) throws Exception {
+        GemoSettings s = new GemoSettings();
+        s.python = dir.resolve("no-such-python").toString();
+        GemoJob job = new GemoJob(s);
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                () -> job.runFiles(ont(dir), sig(dir), dir.resolve("out"), line -> { }));
+        assertFalse(job.cancel(), "the job has failed: a cancellation is no longer accepted");
+        // likewise when the export fails (the work directory does not exist)
+        GemoJob job2 = new GemoJob(s);
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                () -> job2.run(Collections.emptyList(), Arrays.asList("urn:A"), Collections.emptyList(),
+                        dir.resolve("missing"), line -> { }));
+        assertFalse(job2.cancel());
+    }
+
+    @Test
+    void aCancelAcceptedBeforeAFailureGivesACancelledResult(@TempDir Path dir) throws Exception {
+        GemoSettings s = new GemoSettings();
+        s.python = dir.resolve("no-such-python").toString();
+        GemoJob job = new GemoJob(s);
+        boolean[] accepted = new boolean[1];
+        GemoJob.GemoResult r = job.run(Collections.emptyList(), Arrays.asList("urn:A"), Collections.emptyList(),
+                dir, line -> {
+                    if (line.startsWith("[plugin] exporting")) {
+                        accepted[0] = job.cancel();
+                        throw new java.io.UncheckedIOException(new java.io.IOException("disk full"));
+                    }
+                });
+        assertTrue(accepted[0]);
+        assertEquals("cancelled", r.status());
+        assertTrue(job.cancel(), "still cancelled");
+    }
+
     /**
      * End-to-end run of the real GeMo on Example 8 of the paper. Enabled when the system property
      * or environment variable GEMO_E2E_PYTHON names a Python interpreter that has GeMo's
@@ -400,5 +536,69 @@ class GemoJobTest {
         }
         assertTrue(plain.contains(df.getOWLSubClassOfAxiom(a, b)) && plain.contains(df.getOWLSubClassOfAxiom(b, c)),
                 plain.toString());
+    }
+
+    /**
+     * End-to-end: the empty signature is valid; for an inconsistent ontology gm* is
+     * owl:Thing SubClassOf owl:Nothing. Enabled like {@link #realGemoOnPaperExample8}.
+     */
+    @Test
+    void realGemoWithTheEmptySignature(@TempDir Path dir) throws Exception {
+        String python = System.getProperty("GEMO_E2E_PYTHON", System.getenv("GEMO_E2E_PYTHON"));
+        assumeTrue(python != null && !python.isEmpty(), "GEMO_E2E_PYTHON not set");
+        Path home = Paths.get(System.getProperty("gemo.plugin.basedir", ".")).toAbsolutePath().getParent();
+        OWLOntologyManager man = OWLManager.createOWLOntologyManager();
+        OWLDataFactory df = man.getOWLDataFactory();
+        OWLOntology o = man.createOntology(IRI.create("urn:o"));
+        OWLClass x = df.getOWLClass(IRI.create("urn:X"));
+        man.addAxiom(o, df.getOWLSubClassOfAxiom(df.getOWLThing(), x));
+        man.addAxiom(o, df.getOWLSubClassOfAxiom(x, df.getOWLNothing()));
+        GemoSettings s = new GemoSettings();
+        s.python = python;
+        s.gemoHome = home.toString();
+        s.timeoutSeconds = 300;
+        s.deductiveModule = true;
+        GemoJob.GemoResult r = new GemoJob(s).run(o, Collections.emptyList(), Collections.emptyList(), dir,
+                line -> { });
+        assertTrue(r.ok(), r.status());
+        assertEquals(Collections.singleton(df.getOWLSubClassOfAxiom(df.getOWLThing(), df.getOWLNothing())),
+                OWLManager.createOWLOntologyManager().loadOntologyFromOntologyDocument(r.gmStar.toFile())
+                        .getLogicalAxioms());
+        assertEquals(o.getLogicalAxioms(), OWLManager.createOWLOntologyManager()
+                .loadOntologyFromOntologyDocument(r.dm.toFile()).getLogicalAxioms());
+    }
+
+    /**
+     * End-to-end: an IRI with a line break (outside the signature) reaches GeMo unchanged.
+     * Enabled like {@link #realGemoOnPaperExample8}.
+     */
+    @Test
+    void realGemoOnAnIriWithALineBreak(@TempDir Path dir) throws Exception {
+        String python = System.getProperty("GEMO_E2E_PYTHON", System.getenv("GEMO_E2E_PYTHON"));
+        assumeTrue(python != null && !python.isEmpty(), "GEMO_E2E_PYTHON not set");
+        Path home = Paths.get(System.getProperty("gemo.plugin.basedir", ".")).toAbsolutePath().getParent();
+        OWLOntologyManager man = OWLManager.createOWLOntologyManager();
+        OWLDataFactory df = man.getOWLDataFactory();
+        OWLOntology o = man.createOntology(IRI.create("urn:o"));
+        OWLClass a = df.getOWLClass(IRI.create("urn:A"));
+        OWLClass b = df.getOWLClass(IRI.create("urn:B"));
+        OWLClass x = df.getOWLClass(IRI.create("urn:X\nbroken"));
+        man.addAxiom(o, df.getOWLSubClassOfAxiom(a, x));
+        man.addAxiom(o, df.getOWLSubClassOfAxiom(x, b, Collections.singleton(
+                df.getOWLAnnotation(df.getRDFSComment(), df.getOWLLiteral("line\nbreak")))));
+        GemoSettings s = new GemoSettings();
+        s.python = python;
+        s.gemoHome = home.toString();
+        s.timeoutSeconds = 300;
+        s.deductiveModule = true;
+        GemoJob.GemoResult r = new GemoJob(s).run(o, Arrays.asList("urn:A", "urn:B"), Collections.emptyList(), dir,
+                line -> { });
+        assertTrue(r.ok(), r.status());
+        assertEquals(Collections.singleton(df.getOWLSubClassOfAxiom(a, b)),
+                OWLManager.createOWLOntologyManager().loadOntologyFromOntologyDocument(r.gmStar.toFile())
+                        .getLogicalAxioms());
+        java.util.Set<? extends OWLAxiom> dm = OWLManager.createOWLOntologyManager()
+                .loadOntologyFromOntologyDocument(r.dm.toFile()).getLogicalAxioms();
+        assertEquals(o.getLogicalAxioms(), dm);
     }
 }
