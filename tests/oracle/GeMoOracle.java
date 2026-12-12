@@ -9,6 +9,7 @@ import org.semanticweb.owlapi.apibinding.OWLManager;
 import org.semanticweb.owlapi.model.*;
 import org.semanticweb.owlapi.model.parameters.Imports;
 import org.semanticweb.owlapi.reasoner.OWLReasoner;
+import org.semanticweb.owlapi.util.OWLObjectDuplicator;
 
 import uk.ac.man.cs.lethe.forgetting.AlchTBoxForgetter;
 
@@ -24,14 +25,31 @@ import uk.ac.man.cs.lethe.forgetting.AlchTBoxForgetter;
  *                       preserves all Sigma-entailments (Sigma-inseparability);
  *   (3) with --subset:  RESULT is a subset of ONTOLOGY (deductive module): every logical
  *                       axiom of RESULT, annotations included, is an axiom of the imports
- *                       closure of ONTOLOGY;
+ *                       closure of ONTOLOGY (not_in_O), and so is every axiom of RESULT of any
+ *                       kind, declarations and annotation axioms included (not_in_O_all_axioms).
+ *                       The two documents are parsed separately, and the OWL API gives the
+ *                       anonymous individuals (blank nodes, _:x) of each parse fresh ids, so
+ *                       axioms are compared modulo one injective renaming of the anonymous
+ *                       individuals of RESULT into those of ONTOLOGY, the same for all axioms
+ *                       compared: a RESULT that splits one shared blank node of ONTOLOGY in two,
+ *                       or merges two, is not a subset;
  *   (4) sampled:        RESULT |= every small Sigma-axiom C <= D of a sample that ONTOLOGY
  *                       entails.
  * RESULT stands for its imports closure. Prints one JSON object on the last line of stdout.
  */
 public class GeMoOracle {
+    /** A JSON string literal body: printable ASCII as is, everything else (control characters,
+     *  U+2028/U+2029, any non-ASCII character, lone surrogates) as a \\uXXXX escape, so that
+     *  the output line is pure ASCII and contains no line terminator of any kind. */
     static String esc(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ");
+        StringBuilder b = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\') b.append('\\').append(c);
+            else if (c >= 0x20 && c < 0x7F) b.append(c);
+            else b.append(String.format("\\u%04x", (int) c));
+        }
+        return b.toString();
     }
 
     public static void main(String[] args) throws Exception {
@@ -84,22 +102,43 @@ public class GeMoOracle {
 
         // (3) subset: every logical axiom of RESULT is an axiom of the imports closure of
         //     ONTOLOGY, exactly, i.e. including its annotations (OWLAxiom.equals compares
-        //     annotations). not_in_O_ignoring_annotations counts the axioms that are not even
-        //     an axiom of ONTOLOGY with its annotations removed.
-        int notInO = 0, notInOIgnoringAnnotations = 0;
+        //     annotations); not_in_O_ignoring_annotations counts the logical axioms that are not
+        //     even an axiom of ONTOLOGY with its annotations removed, not_in_O_all_axioms the
+        //     axioms of any kind (declarations, annotation assertions, ...) that are not axioms
+        //     of ONTOLOGY. Each count is taken modulo the best injective renaming of anonymous
+        //     individuals (see AnonMatcher); subset_search_incomplete says that the search for
+        //     it was cut short, the counts being upper bounds then.
+        int notInO = 0, notInOIgnoringAnnotations = 0, notInOAll = 0;
+        boolean subsetIncomplete = false;
         if (subset) {
-            Set<OWLAxiom> oAx = new HashSet<>(ont.getLogicalAxioms(Imports.INCLUDED));
-            Set<OWLAxiom> oAxPlain = new HashSet<>();
-            for (OWLAxiom a : oAx) oAxPlain.add(a.getAxiomWithoutAnnotations());
-            for (OWLAxiom ax : resAxioms)
-                if (!oAx.contains(ax)) {
-                    notInO++;
-                    boolean plain = oAxPlain.contains(ax.getAxiomWithoutAnnotations());
-                    if (!plain) notInOIgnoringAnnotations++;
-                    if (problems.size() < 10)
-                        problems.add((plain ? "NOT_IN_O (annotations differ): " : "NOT_IN_O: ") + ax);
-                }
+            Set<OWLAxiom> oAll = ont.getAxioms(Imports.INCLUDED);
+            Set<OWLAxiom> oLogical = new HashSet<>(ont.getLogicalAxioms(Imports.INCLUDED));
+            Set<OWLAxiom> oPlain = new HashSet<>();
+            for (OWLAxiom a : oLogical) oPlain.add(a.getAxiomWithoutAnnotations());
+            List<OWLAxiom> resPlain = new ArrayList<>();
+            for (OWLAxiom a : resAxioms) resPlain.add(a.getAxiomWithoutAnnotations());
+
+            AnonMatcher logical = new AnonMatcher(man, new ArrayList<>(resAxioms), oLogical);
+            AnonMatcher plain = new AnonMatcher(man, resPlain, oPlain);
+            AnonMatcher all = new AnonMatcher(man, new ArrayList<>(res.getAxioms(Imports.INCLUDED)), oAll);
+            notInO = logical.unmatched.size();
+            notInOIgnoringAnnotations = plain.unmatched.size();
+            notInOAll = all.unmatched.size();
+            subsetIncomplete = logical.incomplete || plain.incomplete || all.incomplete;
+            Set<OWLAxiom> plainMissing = new HashSet<>(plain.unmatched);
+            for (OWLAxiom ax : logical.unmatched)
+                if (problems.size() < 10)
+                    problems.add((plainMissing.contains(ax.getAxiomWithoutAnnotations())
+                                  ? "NOT_IN_O: " : "NOT_IN_O (annotations or blank nodes differ): ") + ax);
+            for (OWLAxiom ax : all.unmatched)
+                if (!ax.isLogicalAxiom() && problems.size() < 10) problems.add("NOT_IN_O (non-logical axiom): " + ax);
         }
+        final int fNotInO = notInO, fNotInOPlain = notInOIgnoringAnnotations, fNotInOAll = notInOAll;
+        final boolean fSubsetIncomplete = subsetIncomplete;
+        subsetFields = sb -> sb.append(",\"not_in_O\":").append(fNotInO)
+                               .append(",\"not_in_O_ignoring_annotations\":").append(fNotInOPlain)
+                               .append(",\"not_in_O_all_axioms\":").append(fNotInOAll)
+                               .append(",\"subset_search_incomplete\":").append(fSubsetIncomplete);
 
         // inconsistent inputs: HermiT answers no entailment query for them. If O is inconsistent,
         // soundness is trivial and the result must be inconsistent too (O entails the
@@ -110,7 +149,7 @@ public class GeMoOracle {
         if (!rO.isConsistent()) {
             int lost = resConsistent ? 1 : 0;
             if (lost > 0) problems.add("SAMPLED_SIGMA_ENTAILMENT_LOST: SubClassOf(owl:Thing owl:Nothing) (O is inconsistent)");
-            emit(0, 0, lost, 1, notInO, notInOIgnoringAnnotations, "inconsistent_O", -1, resAxioms.size(), problems);
+            emit(0, 0, lost, 1, "inconsistent_O", -1, resAxioms.size(), problems);
             return;
         }
 
@@ -123,7 +162,7 @@ public class GeMoOracle {
             }
         }
         if (!resConsistent) {  // an inconsistent result entails everything: nothing can be lost
-            emit(unsound, 0, 0, 0, notInO, notInOIgnoringAnnotations, "inconsistent_result", -1, resAxioms.size(), problems);
+            emit(unsound, 0, 0, 0, "inconsistent_result", -1, resAxioms.size(), problems);
             return;
         }
 
@@ -249,7 +288,7 @@ public class GeMoOracle {
             uiStatus = "ui_error:" + t.getClass().getSimpleName();
         }
 
-        emit(unsound, missing, sampledMissing, sampledChecked, notInO, notInOIgnoringAnnotations, uiStatus, uiSize,
+        emit(unsound, missing, sampledMissing, sampledChecked, uiStatus, uiSize,
              resAxioms.size(), problems);
     }
 
@@ -263,6 +302,156 @@ public class GeMoOracle {
         if (!checked.add(ax)) return false;
         toCheck.add(ax);
         return true;
+    }
+
+    /** Copies an OWL object with every anonymous individual replaced by its image under f. */
+    static final class AnonRenamer extends OWLObjectDuplicator {
+        final java.util.function.Function<OWLAnonymousIndividual, OWLAnonymousIndividual> f;
+
+        AnonRenamer(OWLOntologyManager man, java.util.function.Function<OWLAnonymousIndividual, OWLAnonymousIndividual> f) {
+            super(man);
+            this.f = f;
+        }
+
+        @Override
+        public OWLAnonymousIndividual visit(OWLAnonymousIndividual a) { return f.apply(a); }
+    }
+
+    /**
+     * Which axioms of a list RES are not axioms of a set O, modulo the best injective renaming
+     * of the anonymous individuals of RES into those of O: an axiom without anonymous
+     * individuals must be in O itself; for the others, one renaming m is chosen for all of RES
+     * together (m maps distinct individuals to distinct ones, so the sharing of blank nodes
+     * between axioms is preserved in both directions), so as to leave as few axioms unmatched
+     * as possible (branch and bound over the candidates of each axiom, i.e. the axioms of O
+     * equal to it once every anonymous individual is replaced by one placeholder; the first
+     * branch is the greedy choice). After NODE_LIMIT search nodes the best renaming found so far
+     * is used and incomplete is set.
+     */
+    static final class AnonMatcher {
+        static final long NODE_LIMIT = 1_000_000;
+        static final int MAX_FREE = 7;  // at most 7! renamings tried per (axiom, candidate)
+
+        final List<OWLAxiom> unmatched = new ArrayList<>();
+        boolean incomplete = false;   // the search was cut short or skipped some renamings
+        private boolean aborted = false;
+
+        private final OWLOntologyManager man;
+        private final List<OWLAxiom> items = new ArrayList<>();
+        private final List<List<OWLAxiom>> cands = new ArrayList<>();
+        private final Map<OWLAnonymousIndividual, OWLAnonymousIndividual> fwd = new HashMap<>(), bwd = new HashMap<>();
+        private int best;
+        private boolean[] bestMatched, matched;
+        private long nodes = 0;
+        private final Map<OWLAxiom, List<OWLAnonymousIndividual>> anonCache = new HashMap<>();
+
+        AnonMatcher(OWLOntologyManager man, List<OWLAxiom> res, Set<OWLAxiom> o) {
+            this.man = man;
+            OWLAnonymousIndividual placeholder = man.getOWLDataFactory().getOWLAnonymousIndividual("_:gemo-oracle-placeholder");
+            AnonRenamer toPlaceholder = new AnonRenamer(man, a -> placeholder);
+            Map<OWLAxiom, List<OWLAxiom>> index = new HashMap<>();
+            for (OWLAxiom ax : o)
+                if (!anons(ax).isEmpty())
+                    index.computeIfAbsent(toPlaceholder.duplicateObject(ax), k -> new ArrayList<>()).add(ax);
+            List<OWLAxiom> withAnons = new ArrayList<>();
+            for (OWLAxiom ax : res) {
+                if (anons(ax).isEmpty()) {
+                    if (!o.contains(ax)) unmatched.add(ax);
+                    continue;
+                }
+                List<OWLAxiom> c = index.get(toPlaceholder.duplicateObject(ax));
+                if (c == null) unmatched.add(ax);
+                else withAnons.add(ax);
+            }
+            // order: breadth first over shared individuals, so that axioms constraining each
+            // other are decided one after the other
+            Map<OWLAnonymousIndividual, List<OWLAxiom>> byInd = new HashMap<>();
+            for (OWLAxiom ax : withAnons)
+                for (OWLAnonymousIndividual a : anons(ax)) byInd.computeIfAbsent(a, k -> new ArrayList<>()).add(ax);
+            Set<OWLAxiom> seen = new HashSet<>();
+            for (OWLAxiom start : withAnons) {
+                if (!seen.add(start)) continue;
+                Deque<OWLAxiom> queue = new ArrayDeque<>(Collections.singleton(start));
+                while (!queue.isEmpty()) {
+                    OWLAxiom ax = queue.poll();
+                    items.add(ax);
+                    cands.add(index.get(toPlaceholder.duplicateObject(ax)));
+                    for (OWLAnonymousIndividual a : anons(ax))
+                        for (OWLAxiom next : byInd.get(a))
+                            if (seen.add(next)) queue.add(next);
+                }
+            }
+            if (items.isEmpty()) return;
+            best = items.size() + 1;
+            matched = new boolean[items.size()];
+            bestMatched = new boolean[items.size()];
+            Thread t = new Thread(null, () -> search(0, 0), "anon-matcher", 1L << 28);  // deep recursion
+            t.start();
+            try {
+                t.join();
+            } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+            }
+            for (int i = 0; i < items.size(); i++)
+                if (!bestMatched[i]) unmatched.add(items.get(i));
+        }
+
+        /** The distinct anonymous individuals of an axiom, annotations included. */
+        List<OWLAnonymousIndividual> anons(OWLAxiom x) {
+            return anonCache.computeIfAbsent(x, k -> {
+                Set<OWLAnonymousIndividual> s = new LinkedHashSet<>();
+                new AnonRenamer(man, a -> { s.add(a); return a; }).duplicateObject(k);
+                return new ArrayList<>(s);
+            });
+        }
+
+        private void search(int i, int cost) {
+            if (cost >= best || aborted) return;
+            if (++nodes > NODE_LIMIT) { incomplete = aborted = true; return; }
+            if (i == items.size()) {
+                best = cost;
+                System.arraycopy(matched, 0, bestMatched, 0, matched.length);
+                return;
+            }
+            OWLAxiom ax = items.get(i);
+            List<OWLAnonymousIndividual> mine = anons(ax);
+            for (OWLAxiom cand : cands.get(i)) {
+                List<OWLAnonymousIndividual> theirs = anons(cand);
+                if (theirs.size() != mine.size()) continue;
+                // individuals of ax not renamed yet, and the individuals of cand free for them
+                List<OWLAnonymousIndividual> free = new ArrayList<>(), targets = new ArrayList<>();
+                boolean ok = true;
+                for (OWLAnonymousIndividual a : mine)
+                    if (!fwd.containsKey(a)) free.add(a);
+                    else if (!theirs.contains(fwd.get(a))) ok = false;
+                for (OWLAnonymousIndividual b : theirs)
+                    if (!bwd.containsKey(b)) targets.add(b);
+                if (!ok || free.size() != targets.size()) continue;
+                if (free.size() > MAX_FREE) { incomplete = true; continue; }
+                for (List<OWLAnonymousIndividual> perm : permutations(targets)) {
+                    for (int k = 0; k < free.size(); k++) { fwd.put(free.get(k), perm.get(k)); bwd.put(perm.get(k), free.get(k)); }
+                    if (new AnonRenamer(man, fwd::get).duplicateObject(ax).equals(cand)) {
+                        matched[i] = true;
+                        search(i + 1, cost);
+                        matched[i] = false;
+                    }
+                    for (int k = 0; k < free.size(); k++) { fwd.remove(free.get(k)); bwd.remove(perm.get(k)); }
+                    if (best == 0 || aborted) return;
+                }
+            }
+            search(i + 1, cost + 1);  // leave ax unmatched
+        }
+
+        static <T> List<List<T>> permutations(List<T> xs) {
+            List<List<T>> out = new ArrayList<>();
+            if (xs.isEmpty()) { out.add(new ArrayList<>()); return out; }
+            for (int i = 0; i < xs.size(); i++) {
+                List<T> rest = new ArrayList<>(xs);
+                T x = rest.remove(i);
+                for (List<T> p : permutations(rest)) { p.add(0, x); out.add(p); }
+            }
+            return out;
+        }
     }
 
     /** A list of class expressions whose elements are built on demand from their index. */
@@ -366,16 +555,18 @@ public class GeMoOracle {
         }
     }
 
-    static void emit(int unsound, int missing, int sampledMissing, int sampledChecked, int notInO, int notInOPlain,
+    /** Appends the fields of the subset check (3) to the JSON object. */
+    static java.util.function.Consumer<StringBuilder> subsetFields = sb -> {};
+
+    static void emit(int unsound, int missing, int sampledMissing, int sampledChecked,
                      String uiStatus, int uiSize, int resultSize, List<String> problems) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"unsound\":").append(unsound)
           .append(",\"missing\":").append(missing)
           .append(",\"sampled_missing\":").append(sampledMissing)
-          .append(",\"sampled_checked\":").append(sampledChecked)
-          .append(",\"not_in_O\":").append(notInO)
-          .append(",\"not_in_O_ignoring_annotations\":").append(notInOPlain)
-          .append(",\"ui_status\":\"").append(uiStatus).append("\"")
+          .append(",\"sampled_checked\":").append(sampledChecked);
+        subsetFields.accept(sb);
+        sb.append(",\"ui_status\":\"").append(esc(uiStatus)).append("\"")
           .append(",\"ui_size\":").append(uiSize)
           .append(",\"result_size\":").append(resultSize)
           .append(",\"problems\":[");

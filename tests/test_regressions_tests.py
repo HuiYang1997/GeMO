@@ -89,7 +89,7 @@ def run_oracle(classes, ont, res, sig, subset=False, timeout=120):
     cmd = ["java", "-cp", JAR + os.pathsep + classes, "GeMoOracle", str(ont), str(res), str(sig)]
     p = subprocess.run(cmd + (["--subset"] if subset else []), stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL, timeout=timeout, check=True)
-    return json.loads([line for line in p.stdout.decode().splitlines() if line.startswith("{")][-1])
+    return json.loads([line for line in p.stdout.split(b"\n") if line.startswith(b"{")][-1])
 
 
 def write(path, text):
@@ -187,3 +187,198 @@ def test_oracle_reads_signature_lines_strictly(oracle_classes, tmp_path):
     # further lines: a class if there is one, else a role
     sig = write(tmp_path / "o3.sig", "\n\nurn:A urn:r\n")
     assert run_oracle(oracle_classes, ont, empty, sig)["sampled_missing"] > 0
+
+
+# ---------------------------------------------------------------- round 3
+
+def load_run_suite():
+    spec = importlib.util.spec_from_file_location("run_suite_r3", os.path.join(HERE, "run_suite.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SHARED = ("Ontology(\n"
+          "SubClassOf(Annotation(<urn:source> _:{0}) <urn:A> <urn:B>)\n"
+          "SubClassOf(Annotation(<urn:source> _:{1}) <urn:B> <urn:C>)\n"
+          "AnnotationAssertion(<urn:label> _:{2} \"x\")\n)\n")
+
+
+def test_oracle_compares_blank_nodes_modulo_renaming(oracle_classes, tmp_path):
+    # io-api-plugin#13: the OWL API gives the blank nodes of each parse fresh ids
+    single = write(tmp_path / "single.owl", "Ontology(\nSubClassOf(Annotation(<urn:source> _:s) <urn:A> <urn:B>)\n)\n")
+    sig1 = write(tmp_path / "s1.sig", "urn:A urn:B\n\n")
+    r = run_oracle(oracle_classes, single, single, sig1, subset=True)
+    assert (r["not_in_O"], r["not_in_O_all_axioms"]) == (0, 0)
+
+    ont = write(tmp_path / "o.owl", SHARED.format("s", "s", "s"))
+    sig = write(tmp_path / "o.sig", "urn:A urn:C\n\n")
+    cases = {
+        "same.owl": (SHARED.format("s", "s", "s"), 0, 0),
+        "renamed.owl": (SHARED.format("t", "t", "t"), 0, 0),        # sharing kept: correct
+        "logical.owl": ("Ontology(\nSubClassOf(Annotation(<urn:source> _:q) <urn:A> <urn:B>)\n"
+                        "SubClassOf(Annotation(<urn:source> _:q) <urn:B> <urn:C>)\n)\n", 0, 0),
+        "split.owl": (SHARED.format("a", "b", "a"), 1, 1),          # sharing split
+        "split_assertion.owl": (SHARED.format("a", "a", "b"), 0, 1),
+    }
+    for name, (text, logical, all_axioms) in cases.items():
+        r = run_oracle(oracle_classes, ont, write(tmp_path / name, text), sig, subset=True)
+        assert (r["not_in_O"], r["not_in_O_ignoring_annotations"], r["not_in_O_all_axioms"]) == \
+            (logical, 0, all_axioms), name
+    # two blank nodes in O merged into one in the result
+    split_o = write(tmp_path / "split_o.owl", SHARED.format("a", "b", "a"))
+    r = run_oracle(oracle_classes, split_o, tmp_path / "logical.owl", sig, subset=True)
+    assert r["not_in_O"] == 1 and not r["subset_search_incomplete"]
+
+
+def test_oracle_checks_all_axioms_for_subset(oracle_classes, tmp_path):
+    # io-api-plugin#12: declarations and annotation axioms of the result must be in O, exactly
+    ont = write(tmp_path / "o.owl", "Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\nOntology(\n"
+                "Declaration(Annotation(rdfs:comment \"d\") Class(<urn:A>))\n"
+                "AnnotationAssertion(rdfs:label <urn:A> \"a\")\nSubClassOf(<urn:A> <urn:B>)\n)\n")
+    sig = write(tmp_path / "o.sig", "urn:A urn:B\n\n")
+    exact = write(tmp_path / "exact.owl", "Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\nOntology(\n"
+                  "Declaration(Annotation(rdfs:comment \"d\") Class(<urn:A>))\n"
+                  "AnnotationAssertion(rdfs:label <urn:A> \"a\")\nSubClassOf(<urn:A> <urn:B>)\n)\n")
+    synthesized = write(tmp_path / "synth.owl", "Ontology(\nDeclaration(Class(<urn:A>))\n"
+                        "Declaration(Class(<urn:B>))\nSubClassOf(<urn:A> <urn:B>)\n)\n")
+    label = write(tmp_path / "label.owl", "Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\nOntology(\n"
+                  "AnnotationAssertion(rdfs:label <urn:A> \"b\")\nSubClassOf(<urn:A> <urn:B>)\n)\n")
+    r = run_oracle(oracle_classes, ont, exact, sig, subset=True)
+    assert (r["not_in_O"], r["not_in_O_all_axioms"]) == (0, 0)
+    # A's declaration lacks its annotation, B's is not in O at all
+    r = run_oracle(oracle_classes, ont, synthesized, sig, subset=True)
+    assert (r["not_in_O"], r["not_in_O_all_axioms"]) == (0, 2)
+    assert sum(p.startswith("NOT_IN_O (non-logical axiom): Declaration") for p in r["problems"]) == 2
+    r = run_oracle(oracle_classes, ont, label, sig, subset=True)
+    assert (r["not_in_O"], r["not_in_O_all_axioms"]) == (0, 1)
+
+
+def test_oracle_json_survives_control_and_separator_characters(oracle_classes, tmp_path):
+    # io-api-plugin#14: diagnostics with U+2028, tab, CR used to break the JSON line
+    weird = ["urn:B x", "urn:T\tx", "urn:R\rx", "urn:N\u0085x "]
+    ont = write(tmp_path / "o.owl", "Ontology(\n" + "".join(f"SubClassOf(<urn:A> <{w}>)\n" for w in weird) + ")\n")
+    sig = write(tmp_path / "o.sig", "urn:A " + " ".join(w for w in weird if "\t" not in w and "\r" not in w)
+                + "\n\n")
+    bad = write(tmp_path / "bad.owl", "Ontology(\n" + "".join(f"SubClassOf(<{w}> <urn:A>)\n" for w in weird) + ")\n")
+    cmd = ["java", "-cp", JAR + os.pathsep + oracle_classes, "GeMoOracle", str(ont), str(bad), str(sig)]
+    out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120).stdout
+    report = [line for line in out.split(b"\n") if line.startswith(b"{")]
+    assert len(report) == 1 and report[0].isascii()
+    r = json.loads(report[0])
+    assert r["unsound"] == 4
+    assert all(any(w in p for p in r["problems"]) for w in weird)
+    # the suite's reader returns the same record
+    rs = load_run_suite()
+    r2 = rs.oracle(oracle_classes, str(ont), str(bad), str(sig))
+    assert r2["unsound"] == 4 and all(any(w in p for p in r2["problems"]) for w in weird)
+
+
+def test_run_suite_reports_malformed_oracle_output(monkeypatch):
+    rs = load_run_suite()
+
+    class Done:
+        returncode = 0
+        stdout = b'noise\n{"unsound": 0, "problems": ["\t"]}\n'
+    monkeypatch.setattr(rs.subprocess, "run", lambda *a, **k: Done)
+    assert "oracle_error" in rs.oracle("c", "o", "r", "s")
+    Done.stdout = b'{"unsound": 0, "x": "a\xe2\x80\xa8b"}\nlater line\n'
+    assert rs.oracle("c", "o", "r", "s") == {"unsound": 0, "x": "a b"}
+    Done.stdout = b"Exception in thread main\n"
+    assert "oracle_error" in rs.oracle("c", "o", "r", "s")
+
+
+def test_run_suite_lists_case_dir_literally_and_resolves_symlinks(tmp_path):
+    # io-api-plugin#21 (glob metacharacters) and #7 (symlink followed by ..), and --gm/--dm
+    case = ("Ontology(\nDeclaration(Class(<urn:A>)) Declaration(Class(<urn:B>)) Declaration(Class(<urn:C>))\n"
+            "SubClassOf(<urn:A> <urn:B>)\nSubClassOf(<urn:B> <urn:C>)\n)\n")
+    real = tmp_path / "x" / "cases[1]"
+    real.mkdir(parents=True)
+    write(real / "case.owl", case)
+    write(real / "case.sig", "urn:A urn:C\n\n")
+    decoy = tmp_path / "x" / "cases1"         # what the glob pattern 'cases[1]/*.owl' matches
+    decoy.mkdir()
+    write(decoy / "decoy.owl", "Ontology(\nSubClassOf(<urn:A> <urn:B>)\n)\n")
+    write(decoy / "decoy.sig", "urn:A urn:B\n\n")
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / "via").symlink_to(tmp_path / "x" / "sub", target_is_directory=True)
+    (tmp_path / "x" / "sub").mkdir()
+    out = tmp_path / "results.jsonl"
+    p = subprocess.run([sys.executable, os.path.join(HERE, "run_suite.py"), "w/via/../cases[1]", "--jobs", "1",
+                        "--dm", "--gm", "--out", str(out)], cwd=str(tmp_path), stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=600)
+    assert p.returncode == 0, p.stdout.decode()
+    recs = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["case"] for r in recs] == ["case"]
+    assert recs[0]["status"] == "ok"
+    for k in ("gm_star", "gm", "dm"):
+        assert recs[0][k]["unsound"] == 0 and recs[0][k]["sampled_missing"] == 0, k
+    assert recs[0]["dm"]["not_in_O_all_axioms"] == 0
+
+
+def test_run_suite_counts_lethe_failures_as_inconclusive(tmp_path, monkeypatch):
+    # an oracle record whose LETHE check did not complete is not a strict pass
+    rs = load_run_suite()
+    write(tmp_path / "case.owl", "Ontology(\nSubClassOf(<urn:A> <urn:B>)\n)\n")
+    write(tmp_path / "case.sig", "urn:A urn:B\n\n")
+    record = {"unsound": 0, "missing": 0, "sampled_missing": 0, "sampled_checked": 1,
+              "ui_status": "ui_timeout", "ui_size": -1, "result_size": 1, "problems": []}
+    monkeypatch.setattr(rs, "oracle", lambda *a, **k: dict(record))
+
+    class Args:
+        timeout, dm, gm, gemo_path = 120, False, False, "x"
+    Args.strict = False
+    rec = rs.run_case(str(tmp_path / "case.owl"), Args, "classes")
+    assert rec["status"] == "ok" and rec["lethe_inconclusive"] == ["gm_star:ui_timeout"]
+    Args.strict = True
+    rec = rs.run_case(str(tmp_path / "case.owl"), Args, "classes")
+    assert rec["status"] == "INCONCLUSIVE gm_star:ui_timeout"
+    record["ui_status"] = "ok"
+    assert rs.run_case(str(tmp_path / "case.owl"), Args, "classes")["status"] == "ok"
+    for status in ("ui_has_fresh_names", "ui_error:StackOverflowError"):
+        assert rs.lethe_inconclusive({"ui_status": status})
+    for status in ("ok", "inconsistent_O", "inconsistent_result"):
+        assert not rs.lethe_inconclusive({"ui_status": status})
+
+
+def has_repeated_operand(text):
+    """Whether some ObjectIntersectionOf/ObjectUnionOf of the text has two equal operands."""
+    import re
+    tokens = re.findall(r'<[^>]*>|"(?:[^"\\]|\\.)*"|[()]|[^\s()<>"]+', text)
+    found = []
+
+    def parse(i):  # nodes from tokens[i] to the matching ")"; node = atom or (ctor, args)
+        nodes = []
+        while i < len(tokens) and tokens[i] != ")":
+            if i + 1 < len(tokens) and tokens[i + 1] == "(":
+                ctor = tokens[i]
+                args, i = parse(i + 2)
+                if ctor in ("ObjectIntersectionOf", "ObjectUnionOf") and len(set(args)) < len(args):
+                    found.append(ctor)
+                nodes.append((ctor, tuple(args)))
+            else:
+                nodes.append(tokens[i])
+                i += 1
+        return nodes, i + 1
+    parse(0)
+    return bool(found)
+
+
+def test_gen_random_hard_inputs(oracle_classes, tmp_path):
+    out = tmp_path / "hard"
+    subprocess.run([sys.executable, os.path.join(HERE, "gen_random.py"), str(out), "30", "5", "--hard"], check=True)
+    texts = [(out / f"case{i}.owl").read_bytes().decode("utf-8") for i in range(30)]
+    whole = "".join(texts)
+    for feature in ["\r\n", "\r", "\t", " ", "_:b", "Annotation(Annotation(", "Import(<file:",
+                    "<_D", "<Er._D", "(and ", ", ", "Declaration("]:
+        assert feature in whole, repr(feature)
+    assert any(has_repeated_operand(t) for t in texts)
+    # imported ontologies are not cases: every top-level .owl has a .sig
+    assert (out / "imports").is_dir()
+    assert all((out / (name[:-4] + ".sig")).exists() for name in os.listdir(out) if name.endswith(".owl"))
+    # the inputs are valid OWL: the oracle reads them, and an ontology is a subset of itself
+    # (with its blank nodes shared between axioms and imports)
+    i = next(i for i, t in enumerate(texts) if "Import(" in t and "_:b" in t)
+    o = out / f"case{i}.owl"
+    r = run_oracle(oracle_classes, o, o, out / f"case{i}.sig", subset=True, timeout=300)
+    assert (r["unsound"], r["sampled_missing"], r["not_in_O"], r["not_in_O_all_axioms"]) == (0, 0, 0, 0)
