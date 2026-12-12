@@ -95,24 +95,21 @@ def _top_level_keys(h, edges):
 
 
 def _top_level_ancestors(h, e_id, traced=frozenset()):
-    """Top-level clauses of cl(O) that the clause e_id belongs to. The clausifier uses one
-    definer for equal subconcepts of different axioms; the clauses with Q r.D used in the
-    traced inferences (traced) are preferred, all clauses with Q r.D are a fallback."""
-    result, seen, todo = set(), set(), [e_id]
-    while todo:
-        e = todo.pop()
-        if e in seen:
-            continue
-        seen.add(e)
-        definers = [n for n in h.get_hyperedge_tail(e) if isinstance(n, str) and _INTERNAL_DEFINER.match(n)]
-        if not definers:
-            result.add(e)
-            continue
-        for D in definers:
-            parents = [p for QrD in h.D2QrD.get(D, ()) if h.has_node(QrD) for p in h.get_backward_star(QrD)]
-            used = [p for p in parents if p in traced]
-            todo.extend(used or parents)
-    return result
+    """Top-level clauses of cl(O) that the traced clause e_id needs in dm: only real
+    provenance, i.e. the traced clauses themselves. A traced top-level clause (no negative
+    definer) is returned. A clause with a negative definer, not D u C, needs no axiom at all:
+    the axioms of dm are matched with the traced top-level clauses read with every definer D
+    as C_D (the conjunction of all clauses not D u C_j of cl(O), as in gm/gm*), so every model
+    of dm, with D interpreted as C_D, satisfies the traced top-level clauses, and every clause
+    not D u C of cl(O) holds there trivially (C is a conjunct of C_D). Hence it satisfies all
+    traced clauses, so everything derived from them, i.e. gm* (whose definers are written as
+    C_D), and dm entails every Sigma-entailment of O. A clause with Q r.D that took part in
+    the derivation is traced itself (and handled here directly); adding the untraced parents
+    of D (the earlier fallback) pulled unrelated axioms into dm when the clausifier shares D
+    between several axioms."""
+    if any(isinstance(n, str) and _INTERNAL_DEFINER.match(n) for n in h.get_hyperedge_tail(e_id)):
+        return set()
+    return {e_id}
 
 
 def _axiom_lines(path):
