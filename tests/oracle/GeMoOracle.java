@@ -6,6 +6,7 @@ import java.util.*;
 import org.semanticweb.HermiT.ReasonerFactory;
 import org.semanticweb.owlapi.apibinding.OWLManager;
 import org.semanticweb.owlapi.model.*;
+import org.semanticweb.owlapi.model.parameters.Imports;
 import org.semanticweb.owlapi.reasoner.OWLReasoner;
 
 import uk.ac.man.cs.lethe.forgetting.AlchTBoxForgetter;
@@ -38,19 +39,33 @@ public class GeMoOracle {
         OWLOntologyManager man2 = OWLManager.createOWLOntologyManager();
         OWLOntology res = man2.loadOntologyFromOntologyDocument(new File(resPath));
 
-        // signature file: line 1 concept names, line 2 role names (space separated)
-        List<String> lines = Files.readAllLines(Paths.get(sigPath));
-        Set<String> sigNames = new HashSet<>();
-        for (int i = 0; i < Math.min(2, lines.size()); i++)
-            for (String t : lines.get(i).trim().split("\\s+"))
-                if (!t.isEmpty()) sigNames.add(t);
+        // signature file, read exactly as GeMo's load_signature does: every line, UTF-8 with an
+        // optional BOM, names separated by ASCII space/tab/FF/VT, optionally written <IRI>; a
+        // name on line 2 is a role if the ontology has such a role, elsewhere a concept if the
+        // ontology has such a class
+        String sigText = new String(Files.readAllBytes(Paths.get(sigPath)), java.nio.charset.StandardCharsets.UTF_8);
+        if (sigText.startsWith("\uFEFF")) sigText = sigText.substring(1);
+        String[] lines = sigText.split("\r\n|\n|\r", -1);
+        Set<String> sigConcepts = new HashSet<>(), sigRoles = new HashSet<>();
+        for (int i = 0; i < lines.length; i++)
+            for (String t : lines[i].split("[ \t\f\u000B]+")) {
+                if (t.isEmpty()) continue;
+                if (t.startsWith("<") && t.endsWith(">")) t = t.substring(1, t.length() - 1);
+                IRI iri = IRI.create(t);
+                boolean isC = ont.containsClassInSignature(iri, Imports.INCLUDED);
+                boolean isR = ont.containsObjectPropertyInSignature(iri, Imports.INCLUDED);
+                if (isC && (i != 1 || !isR)) sigConcepts.add(t);
+                else if (isR) sigRoles.add(t);
+            }
+        Set<String> sigNames = new HashSet<>(sigConcepts);
+        sigNames.addAll(sigRoles);
 
         Set<OWLEntity> toForget = new HashSet<>();
-        for (OWLClass c : ont.getClassesInSignature())
-            if (!c.isOWLThing() && !c.isOWLNothing() && !sigNames.contains(c.getIRI().toString()))
+        for (OWLClass c : ont.getClassesInSignature(Imports.INCLUDED))
+            if (!c.isOWLThing() && !c.isOWLNothing() && !sigConcepts.contains(c.getIRI().toString()))
                 toForget.add(c);
-        for (OWLObjectProperty p : ont.getObjectPropertiesInSignature())
-            if (!sigNames.contains(p.getIRI().toString())) toForget.add(p);
+        for (OWLObjectProperty p : ont.getObjectPropertiesInSignature(Imports.INCLUDED))
+            if (!sigRoles.contains(p.getIRI().toString())) toForget.add(p);
 
         List<String> problems = new ArrayList<>();
 
@@ -110,11 +125,8 @@ public class GeMoOracle {
         {
             List<OWLClassExpression> atoms = new ArrayList<>();
             List<OWLObjectProperty> roles = new ArrayList<>();
-            for (String n : sigNames) {
-                IRI iri = IRI.create(n);
-                if (ont.containsClassInSignature(iri)) atoms.add(df.getOWLClass(iri));
-                if (ont.containsObjectPropertyInSignature(iri)) roles.add(df.getOWLObjectProperty(iri));
-            }
+            for (String n : sigConcepts) atoms.add(df.getOWLClass(IRI.create(n)));
+            for (String n : sigRoles) roles.add(df.getOWLObjectProperty(IRI.create(n)));
             List<OWLClassExpression> lits = new ArrayList<>();
             for (OWLClassExpression a : atoms) { lits.add(a); lits.add(df.getOWLObjectComplementOf(a)); }
             List<OWLClassExpression> pool = new ArrayList<>(lits);

@@ -4,16 +4,18 @@ The pipeline traces the inferences that produced gm* back to clauses of cl(O)
 (horn_encoding / mapback2sub_ont). Those are clauses, not axioms of O. Here every traced
 clause is mapped to the axiom of O it was obtained from:
 
-* a clause containing a negative definer (not D or C) belongs to the same axiom as the unique
-  clause containing the literal Qr.D, so we walk up to a "top-level" clause (one without
-  negative definers);
-* every axiom of O is normalised on its own (GemoTools split-normalise, same normaliser); its
-  top-level clauses, with definers D replaced by C_D, identify it. The traced top-level clauses
-  of cl(O) are rendered the same way and looked up.
+* a clause containing a negative definer (not D or C) belongs to the same axiom as a clause
+  containing the literal Qr.D (preferably one used in the traced inferences), so we walk up to
+  a "top-level" clause (one without negative definers);
+* every axiom of the imports closure of O is normalised on its own (GemoTools split-normalise,
+  same normaliser); its top-level clauses, with definers D replaced by (a structural key of)
+  C_D, identify it. The traced top-level clauses of cl(O) are keyed the same way and looked up.
 """
 import os
+import shutil
 
-from .hypergraph_ont import (CLAUSES_JAR, Hypergraph_ont, _INTERNAL_DEFINER, canonical_axiom, run_java)
+from .hypergraph_ont import (CLAUSES_JAR, Hypergraph_ont, JavaTimeout, _INTERNAL_DEFINER,
+                             remaining, run_java)
 from .tools import log
 
 TOOLS_JAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jars", "gemo-tools.jar")
@@ -33,20 +35,69 @@ class _Clauses(Hypergraph_ont):
             self.unfold_D(D)
 
 
+_INTERN = {}
+
+
+def _definer_key(table, D, memo):
+    """Structural, hash-consed key of C_D (from the LazyCD snapshot of unfold_D): equal for
+    definers whose C_D are equal up to the order of conjuncts and disjuncts. Its size is linear
+    in cl(O), while the string of C_D can be exponentially large."""
+    if D in memo:
+        return memo[D]
+    conjuncts = []
+    for parts in table.conjuncts[D]:
+        if not parts:
+            key = 'owl:Nothing'
+            break
+        conjuncts.append(frozenset(p if isinstance(p, str) else (p[0], p[1], _definer_key(table, p[2], memo))
+                                   for p in parts))
+    else:
+        key = frozenset(conjuncts) if conjuncts else 'owl:Thing'
+    if not isinstance(key, str):
+        key = _INTERN.setdefault(key, len(_INTERN))
+    memo[D] = key
+    return key
+
+
+def _clause_key(h, e_id, memo):
+    """Order-insensitive key of a clause without negative definers, with definers D replaced
+    by (the structural key of) C_D; plays the role of canonical_axiom(edges2axiom(e, 'gmStar'))."""
+    tail = set(h.get_hyperedge_tail(e_id))
+    if len(tail) > 1:
+        tail.discard(0)
+    head = set(h.get_hyperedge_head(e_id))
+    if len(head) > 1:
+        head.discard(-1)
+
+    def lit(n):
+        if n == 0:
+            return 'owl:Thing'
+        if n == -1:
+            return 'owl:Nothing'
+        if isinstance(n, int):
+            return h.id2concept[n]
+        D, r = h.get_role_and_definer(n)
+        return ('some' if 'E' in n else 'all', h.role_name(r), _definer_key(h.D2CD, D, memo))
+
+    return frozenset(lit(n) for n in tail), frozenset(lit(n) for n in head)
+
+
 def _has_negative_definer(h, e_id):
     return any(isinstance(n, str) and _INTERNAL_DEFINER.match(n) for n in h.get_hyperedge_tail(e_id))
 
 
 def _top_level_keys(h, edges):
-    keys = set()
+    keys, memo = set(), {}
     for e in edges:
         if not _has_negative_definer(h, e):
-            keys.add(canonical_axiom(h.edges2axiom(e, 'gmStar')))
+            keys.add(_clause_key(h, e, memo))
     return keys
 
 
-def _top_level_ancestors(h, e_id):
-    """Top-level clauses of cl(O) that the clause e_id belongs to."""
+def _top_level_ancestors(h, e_id, traced=frozenset()):
+    """Top-level clauses of cl(O) that the clause e_id belongs to. The clausifier uses one
+    definer for equal subconcepts of different axioms; the clauses with Q r.D used in the
+    traced inferences (traced) are preferred, all clauses with Q r.D are a fallback."""
     result, seen, todo = set(), set(), [e_id]
     while todo:
         e = todo.pop()
@@ -58,9 +109,9 @@ def _top_level_ancestors(h, e_id):
             result.add(e)
             continue
         for D in definers:
-            for QrD in h.D2QrD.get(D, ()):
-                if h.has_node(QrD):
-                    todo.extend(h.get_backward_star(QrD))
+            parents = [p for QrD in h.D2QrD.get(D, ()) if h.has_node(QrD) for p in h.get_backward_star(QrD)]
+            used = [p for p in parents if p in traced]
+            todo.extend(used or parents)
     return result
 
 
@@ -76,16 +127,19 @@ def _axiom_lines(path):
     return lines
 
 
-def deductive_module_axioms(h, traced_clauses, ontology_path, workspace):
+def deductive_module_axioms(h, traced_clauses, ontology_path, workspace, deadline=None):
     """Return dm_Sigma(O) as an OWL functional-syntax document (subset of O's logical axioms)."""
     split_dir = os.path.join(workspace, "split")
+    shutil.rmtree(split_dir, ignore_errors=True)  # stale files of an earlier run
     run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "split-normalise",
-              os.path.abspath(ontology_path), split_dir])
-    with open(os.path.join(split_dir, "count.txt")) as f:
+              os.path.abspath(ontology_path), split_dir], timeout=remaining(deadline))
+    with open(os.path.join(split_dir, "count.txt"), encoding="utf-8") as f:
         n_axioms = int(f.read().strip())
 
     key2axioms = {}
     for i in range(n_axioms):
+        if deadline is not None and remaining(deadline) <= 0:
+            raise JavaTimeout("time limit reached while computing the deductive module")
         cl = os.path.join(split_dir, f"axiom_{i}.cl")
         if not os.path.exists(cl):
             continue
@@ -93,14 +147,14 @@ def deductive_module_axioms(h, traced_clauses, ontology_path, workspace):
         for key in _top_level_keys(g, g.get_hyperedge_id_set()):
             key2axioms.setdefault(key, []).append(i)
 
-    top = set()
+    top, traced = set(), frozenset(traced_clauses)
     for e in traced_clauses:
         if h.has_hyperedge_id(e):
-            top |= _top_level_ancestors(h, e)
+            top |= _top_level_ancestors(h, e, traced)
 
-    chosen, unmatched = set(), []
+    chosen, unmatched, memo = set(), [], {}
     for e in sorted(top):
-        key = canonical_axiom(h.edges2axiom(e, 'gmStar'))
+        key = _clause_key(h, e, memo)
         if key in key2axioms:
             chosen.add(key2axioms[key][0])
         else:

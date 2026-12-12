@@ -4,7 +4,6 @@ import time
 
 from .hypergraph_ont import Hypergraph_ont
 from itertools import product
-from func_timeout import func_set_timeout
 from .horn_encoding import horn_encoding
 from .tools import log
 
@@ -78,7 +77,8 @@ class subH(Hypergraph_ont):
 
     def find_subsumer(self, tail, head):
         """Id of an edge whose clause subsumes tail -> head (subset of literals, modulo the
-        neutral 0 in tails and -1 in heads), or None."""
+        neutral 0 in tails and -1 in heads), or None. In a pre[r] sub-hypergraph, top <= bot is
+        not used as a subsumer."""
         tail = set(tail) - {0}
         head = set(head) - {-1}
         cands = set()
@@ -91,7 +91,14 @@ class subH(Hypergraph_ont):
         if self.has_node(0):
             cands.update(self.get_forward_star(0))  # clauses with an empty tail
         for e in cands:
-            if set(self.get_hyperedge_tail(e)) - {0} <= tail and set(self.get_hyperedge_head(e)) - {-1} <= head:
+            t = set(self.get_hyperedge_tail(e)) - {0}
+            h = set(self.get_hyperedge_head(e)) - {-1}
+            if not t and not h and self.type != 'sub':
+                # top <= bot must not block clauses in the role-isolation sub-hypergraphs
+                # (type pre[r]): D_Sigma(O) is read from their clauses not D_1 u ... u not D_n,
+                # and top <= bot itself is not exported (as in deleteRedundantEdges)
+                continue
+            if t <= tail and h <= head:
                 return e
         return None
 
@@ -163,11 +170,16 @@ class subH(Hypergraph_ont):
                 break
             if self.has_node(n):
                 edgesBContain_n = set(self.get_forward_star(n))
+                if n != 0 and self.has_node(0):
+                    # clauses with an empty tail (T <= C) subsume clauses of every group; T <= bot
+                    # is left out, it must not replace the clauses not D_1 u ... u not D_n that
+                    # D_Sigma(O) is read from
+                    edgesBContain_n.update(e for e in self.get_forward_star(0)
+                                           if self.get_hyperedge_head(e) != {-1})
                 if len(edgesBContain_n) > 1:
-                    self.filter_redundancy_new(edgesBContain_n)
+                    self.filter_redundancy_new(edgesBContain_n, deadline)
         return
 
-    @func_set_timeout(600)
     def forget_new(self, orginalEdges, signature_c):
         # forget (by the A-rule) all concept names except those in signature_c; definers,
         # top and bottom are kept. signature_c may be empty.
@@ -211,7 +223,7 @@ class subH(Hypergraph_ont):
         nodes "x1" and "x2" to a head set containing nodes "x3", "x4", and "x5"
 
         """
-        out_file = open(file_name, 'w')
+        out_file = open(file_name, 'w', encoding='utf-8')
 
         # write first header line
         out_file.write("tail" + sep + "head" + sep + "weight\n")
@@ -246,13 +258,17 @@ class subH(Hypergraph_ont):
 
         out_file.close()
 
-    def filter_redundancy_new(self, setEdges):
-        # delete hyperedges subsumed by another one (top in tails and bottom in heads are neutral)
+    def filter_redundancy_new(self, setEdges, deadline=None):
+        # delete hyperedges subsumed by another one (top in tails and bottom in heads are neutral);
+        # stops at the deadline (time.monotonic()) and applies the deletions found so far
         set_e = list(setEdges)
         set_e.sort(key=lambda x: (len(set(self.get_hyperedge_tail(x)) - {0}),
                                   len(set(self.get_hyperedge_head(x)) - {-1})))
         delete_ind = set([])
         for i in range(1, len(set_e)):
+            if deadline is not None and time.monotonic() > deadline:
+                log('subsumption deletion stopped (time budget used)')
+                break
             e_i = set_e[i]
             for j in range(i):
                 if j not in delete_ind:
@@ -312,12 +328,21 @@ class subH(Hypergraph_ont):
                     if new_tail & new_head:
                         continue
                     key = (new_tail, new_head)
-                    if key not in nxt:
-                        if self.find_subsumer(new_tail, new_head) is not None:
-                            # adding premises only adds literals: every conclusion built
-                            # from this partial one is subsumed by the same clause
-                            continue
-                        nxt[key] = premises + (e_k,)
+                    if key in nxt:
+                        continue
+                    if self.find_subsumer(new_tail, new_head) is not None:
+                        # adding premises only adds literals: every conclusion built
+                        # from this partial one is subsumed by the same clause
+                        continue
+                    # keep the partial conclusions subsumption-minimal: completing a weaker one
+                    # adds the same residual literals, so its conclusions are subsumed by those
+                    # of the stronger one (or, if the stronger one already used the premise
+                    # that would be added, by that premise itself)
+                    if any(t <= new_tail and h <= new_head for (t, h) in nxt):
+                        continue
+                    for k in [k for k in nxt if new_tail <= k[0] and new_head <= k[1]]:
+                        del nxt[k]
+                    nxt[key] = premises + (e_k,)
             partial = nxt
             if not partial:
                 return set([])
@@ -408,7 +433,6 @@ class subH(Hypergraph_ont):
 
         return updated_edges
 
-    @func_set_timeout(600)
     def r_Res(self, new_edges):
         """Apply the r-Rule (roles not in the signature) with every clause not D_1 u ... u not Dn
         (new_edges, the clauses of D_Sigma(O) just added, are among them) until nothing new is
@@ -458,7 +482,7 @@ class subH(Hypergraph_ont):
         else:
             return None
 
-    def split_nodes(self, e_id, head=None, tail=None):
+    def split_nodes(self, e_id, head=None, tail=None, as_list=False):
         # split node in hyperedge e_id to two part:
         #   (i) the set of definers;
         #   (ii) the disjoint concept of the rest part.
@@ -491,6 +515,8 @@ class subH(Hypergraph_ont):
 
         setrest = list(setrest)
         setrest.sort()
+        if as_list:
+            return setDefiners, setrest
         if not setrest:
             # the clause is  not D_1 u ... u not D_n  (its disjunction of the rest is bottom)
             return setDefiners, 'owl:Nothing'
@@ -522,21 +548,37 @@ class subH(Hypergraph_ont):
                 # it is saved for next iteration
                 return False, definersInHead
 
-            e_setD, e_disjunct_rest = self.split_nodes(e_id)
+            e_setD, e_disjuncts = self.split_nodes(e_id, as_list=True)
             # log("conjunct and tail of D", D, head_e, e_setD)
             if len(e_setD) == 1:
-                set_counjunct.append(e_disjunct_rest)
+                set_counjunct.append(frozenset(e_disjuncts))
                 list_edges.append(f"{self.type}:{e_id}")
             else:
                 log(self.get_hyperedge_attributes(e_id))
                 return None, None
 
-        set_counjunct.sort()
         assert set_counjunct
-        if len(set_counjunct) == 1:
-            return set_counjunct[0], list_edges
-        else:
-            return f"(and {' '.join(set_counjunct)})", list_edges
+
+        def disj(ds):
+            ds = sorted(ds)
+            if not ds:
+                return 'owl:Nothing'
+            return ds[0] if len(ds) == 1 else f'(or {" ".join(ds)})'
+
+        def conj(parts):
+            parts = sorted(set(parts))
+            return parts[0] if len(parts) == 1 else f"(and {' '.join(parts)})"
+
+        # factor out the disjuncts common to all clauses: (C u E_1) n ... n (C u E_n) is
+        # written C u (E_1 n ... n E_n), so a restriction copied into several clauses by the
+        # CNF is written once
+        common = frozenset.intersection(*set_counjunct) if len(set_counjunct) > 1 else frozenset()
+        if not common:
+            return conj([disj(c) for c in set_counjunct]), list_edges
+        rests = [c - common for c in set_counjunct]
+        if any(not r for r in rests):
+            return disj(common), list_edges
+        return disj(list(common) + [conj([disj(r) for r in rests])]), list_edges
 
     def D_prop_one_D(self, D, conjunct_tail, edgesGenerateConjunctTail):
         # conjunct_tail (string): conjunction of all C of the form:  \neg D  \sqcup C,

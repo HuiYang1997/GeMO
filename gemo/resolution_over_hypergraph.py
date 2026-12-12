@@ -2,7 +2,6 @@ import time
 import os
 from .resolution import subH
 from .hypergraph_ont import Hypergraph_ont
-from func_timeout import func_set_timeout
 from .tools import log
 
 
@@ -24,14 +23,24 @@ class resolution(Hypergraph_ont):
         self.result_conjunctD = set([])
 
         self.non_forgetable_r = set([])
+        # role literals Q r.D occurring in cl_Sigma(O) (set by the pipeline before D_Sigma(O)
+        # is computed; None = every role literal of cl(O))
+        self.cl_sigma_role_literals = None
+
+    def _qualifying_literals(self, D):
+        QrDs = self.D2QrD.get(D, ())
+        if self.cl_sigma_role_literals is None:
+            return QrDs
+        return {q for q in QrDs if q in self.cl_sigma_role_literals}
 
     def Definers_follow_r(self, r):
         # extract sub graph between {D_i} (exactly one E r. D_i) to \perp
+        # Def. 4 (i): only role literals that occur in cl_Sigma(O) qualify
         definers = {D for D in self.D2QrD if
-                    frozenset(['E', r, D]) in self.D2QrD[D] or frozenset(['A', r, D]) in self.D2QrD[D]}
+                    frozenset(['E', r, D]) in self._qualifying_literals(D)
+                    or frozenset(['A', r, D]) in self._qualifying_literals(D)}
         return definers
 
-    @func_set_timeout(600)
     def extract_Dr(self, r, horn_encod, avaliable_edegs):
         # Horn atoms of this role get their own namespace: edge ids restart at e1 for every role
         self.sub_H = subH(horn_encod, f'pre[{r}]')
@@ -40,6 +49,8 @@ class resolution(Hypergraph_ont):
         # find all definers that under role restriction "Q r."
         Definers_r = self.Definers_follow_r(r)
         log("definers follow r", r, Definers_r)
+        if not Definers_r:
+            return set([])
 
         # locality module for the definers under r, inside the star module for Sigma
         Pe = set(self.star_module(set([]), Definers_r)) & set(avaliable_edegs)
@@ -84,7 +95,7 @@ class resolution(Hypergraph_ont):
 
                 n_only_exist, ok = 0, True
                 for n in e_tail:
-                    QrDs = self.D2QrD.get(n, ())
+                    QrDs = self._qualifying_literals(n)
                     has_A = frozenset(['A', r, n]) in QrDs
                     has_E = frozenset(['E', r, n]) in QrDs
                     if not (has_A or has_E):

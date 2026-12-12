@@ -76,6 +76,53 @@ class GemoJobTest {
     }
 
     @Test
+    void neverReportsTheResultsOfAnEarlierRun(@TempDir Path dir) throws Exception {
+        assumeTrue(!System.getProperty("os.name").toLowerCase().contains("win"));
+        Path out = Files.createDirectories(dir.resolve("out"));
+        GemoSettings ok = new GemoSettings();
+        ok.python = fakePython(dir, "ok", 0).toString();
+        assertTrue(new GemoJob(ok).runFiles(dir.resolve("o.owl"), dir.resolve("s.txt"), out, line -> { }).ok());
+        // a second run in the same directory whose interpreter writes nothing and fails
+        Path failing = dir.resolve("failing-python");
+        Files.write(failing, "#!/bin/sh\nexit 2\n".getBytes(StandardCharsets.UTF_8));
+        Files.setPosixFilePermissions(failing, PosixFilePermissions.fromString("rwxr-xr-x"));
+        GemoSettings bad = new GemoSettings();
+        bad.python = failing.toString();
+        GemoJob.GemoResult r = new GemoJob(bad).runFiles(dir.resolve("o.owl"), dir.resolve("s.txt"), out, line -> { });
+        assertFalse(r.ok());
+        assertNull(r.gmStar);
+        assertEquals("error (exit code 2)", r.status());
+    }
+
+    @Test
+    void aRunWithoutSummaryIsNotOk(@TempDir Path dir) throws Exception {
+        assumeTrue(!System.getProperty("os.name").toLowerCase().contains("win"));
+        Path quiet = dir.resolve("quiet-python");
+        Files.write(quiet, "#!/bin/sh\necho Python 3\nexit 0\n".getBytes(StandardCharsets.UTF_8));
+        Files.setPosixFilePermissions(quiet, PosixFilePermissions.fromString("rwxr-xr-x"));
+        GemoSettings s = new GemoSettings();
+        s.python = quiet.toString();
+        Path out = Files.createDirectories(dir.resolve("out"));
+        GemoJob.GemoResult r = new GemoJob(s).runFiles(dir.resolve("o.owl"), dir.resolve("s.txt"), out, line -> { });
+        assertFalse(r.ok());
+        assertEquals("error (no summary written)", r.status());
+    }
+
+    @Test
+    void aCancelBeforeTheProcessStartsIsKept(@TempDir Path dir) throws Exception {
+        assumeTrue(!System.getProperty("os.name").toLowerCase().contains("win"));
+        GemoSettings s = new GemoSettings();
+        s.python = fakePython(dir, "ok", 0).toString();
+        Path out = Files.createDirectories(dir.resolve("out"));
+        GemoJob job = new GemoJob(s);
+        job.cancel();
+        GemoJob.GemoResult r = job.runFiles(dir.resolve("o.owl"), dir.resolve("s.txt"), out, line -> { });
+        assertEquals("cancelled", r.status());
+        assertFalse(r.ok());
+        assertFalse(Files.exists(out.resolve(GemoCommand.SUMMARY)));
+    }
+
+    @Test
     void exportsLogicalAxiomsOfTheImportsClosure(@TempDir Path dir) throws Exception {
         OWLOntologyManager man = OWLManager.createOWLOntologyManager();
         OWLDataFactory df = man.getOWLDataFactory();

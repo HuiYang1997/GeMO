@@ -37,6 +37,7 @@ import javax.swing.SwingWorker;
 
 import org.gemo.protege.core.GemoJob;
 import org.gemo.protege.core.GemoSettings;
+import org.gemo.protege.core.SignatureFile;
 import org.protege.editor.core.prefs.Preferences;
 import org.protege.editor.core.prefs.PreferencesManager;
 import org.protege.editor.owl.OWLEditorKit;
@@ -212,46 +213,75 @@ public final class GemoPanel extends JPanel {
         }
         OWLOntology ont = mm().getActiveOntology();
         List<String> unknown = new ArrayList<>();
-        for (String raw : text.split("\\s+")) {
+        List<String> ambiguous = new ArrayList<>();
+        for (String raw : SignatureFile.tokens(text)) {
             String n = raw.startsWith("<") && raw.endsWith(">") ? raw.substring(1, raw.length() - 1) : raw;
-            OWLEntity found = resolve(ont, n);
-            if (found == null) {
+            List<OWLEntity> found = resolve(ont, n);
+            if (found.isEmpty()) {
                 unknown.add(n);
-            } else if (found.isOWLObjectProperty()) {
-                addUnique(roles, found.getIRI().toString());
+            } else if (found.size() > 1 && !allSameIri(found)) {
+                List<String> iris = new ArrayList<>();
+                for (OWLEntity e : found) {
+                    iris.add(e.getIRI().toString());
+                }
+                ambiguous.add(n + " (" + String.join(", ", iris) + ")");
             } else {
-                addUnique(concepts, found.getIRI().toString());
+                // one entity, or one IRI used as a class and as a property (punning): add all
+                for (OWLEntity e : found) {
+                    addUnique(e.isOWLObjectProperty() ? roles : concepts, e.getIRI().toString());
+                }
             }
         }
         nameField.setText("");
+        List<String> msgs = new ArrayList<>();
         if (!unknown.isEmpty()) {
-            message("Not found in the active ontology (imports closure): " + String.join(", ", unknown));
+            msgs.add("Not found in the active ontology (imports closure): " + String.join(", ", unknown));
+        }
+        if (!ambiguous.isEmpty()) {
+            msgs.add("Ambiguous, not added (type the full IRI): " + String.join("; ", ambiguous));
+        }
+        if (!msgs.isEmpty()) {
+            message(String.join(". ", msgs));
         }
     }
 
-    private OWLEntity resolve(OWLOntology ont, String n) {
+    private static boolean allSameIri(List<OWLEntity> es) {
+        Set<IRI> iris = new java.util.HashSet<>();
+        for (OWLEntity e : es) {
+            iris.add(e.getIRI());
+        }
+        return iris.size() == 1;
+    }
+
+    /** Classes and object properties named n: by full IRI, otherwise by fragment or rendering. */
+    private List<OWLEntity> resolve(OWLOntology ont, String n) {
+        Set<OWLEntity> exact = new java.util.LinkedHashSet<>();
+        IRI iri = IRI.create(n);
         for (OWLOntology o : ont.getImportsClosure()) {
-            IRI iri = IRI.create(n);
             if (o.containsClassInSignature(iri)) {
-                return o.getOWLOntologyManager().getOWLDataFactory().getOWLClass(iri);
+                exact.add(o.getOWLOntologyManager().getOWLDataFactory().getOWLClass(iri));
             }
             if (o.containsObjectPropertyInSignature(iri)) {
-                return o.getOWLOntologyManager().getOWLDataFactory().getOWLObjectProperty(iri);
+                exact.add(o.getOWLOntologyManager().getOWLDataFactory().getOWLObjectProperty(iri));
             }
         }
+        if (!exact.isEmpty()) {
+            return new ArrayList<>(exact);
+        }
+        Set<OWLEntity> byName = new java.util.LinkedHashSet<>();
         for (OWLOntology o : ont.getImportsClosure()) {
             for (OWLClass c : o.getClassesInSignature()) {
                 if (matches(c, n)) {
-                    return c;
+                    byName.add(c);
                 }
             }
             for (OWLObjectProperty r : o.getObjectPropertiesInSignature()) {
                 if (matches(r, n)) {
-                    return r;
+                    byName.add(r);
                 }
             }
         }
-        return null;
+        return new ArrayList<>(byName);
     }
 
     private boolean matches(OWLEntity e, String n) {
@@ -438,8 +468,8 @@ public final class GemoPanel extends JPanel {
                 String st = res.status();
                 Map<String, Object> sum = res.summary;
                 StringBuilder msg = new StringBuilder("GeMo: " + st);
-                if (sum != null && sum.get("gm_star.axioms") != null) {
-                    msg.append(" | gm*: ").append(sum.get("gm_star.axioms")).append(" axioms, length ")
+                if (sum != null && sum.get("gm_star.clauses") != null) {
+                    msg.append(" | gm*: ").append(sum.get("gm_star.clauses")).append(" axioms, length ")
                             .append(sum.get("gm_star.length"));
                 }
                 if (sum != null && sum.get("dm.axioms") != null) {
@@ -448,11 +478,15 @@ public final class GemoPanel extends JPanel {
                 if (sum != null && sum.get("time_seconds") != null) {
                     msg.append(" | ").append(String.format("%.2f s", ((Number) sum.get("time_seconds")).doubleValue()));
                 }
+                if (!res.ok() && "ok".equals(st)) {
+                    msg.append(" | some requested result files are missing");
+                }
                 status.setText(msg.toString());
-                gmStarTab.show(res.gmStar);
-                dmTab.show(res.dm);
-                gmTab.show(res.gm);
-                if (res.gmStar != null) {
+                // results are shown only for a complete, successful run
+                gmStarTab.show(res.ok() ? res.gmStar : null);
+                dmTab.show(res.ok() ? res.dm : null);
+                gmTab.show(res.ok() ? res.gm : null);
+                if (res.ok()) {
                     tabs.setSelectedIndex(1);
                 }
             } catch (Exception e) {

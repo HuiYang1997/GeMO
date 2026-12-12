@@ -1,3 +1,4 @@
+import re
 import copy
 
 from .resolution_over_hypergraph import resolution
@@ -8,6 +9,7 @@ from .horn_encoding import horn_encoding
 from .tools import log
 from .hypergraph_ont import OWL_THING, OWL_NOTHING
 import os
+import re
 import time
 
 
@@ -184,6 +186,25 @@ class traversalH(resolution):
 
         return self.sub_H.get_hyperedge_id_set()
 
+    def delete_unreferenced_definers(self):
+        """Definition 6, step 2, for definers: delete every clause containing not-D when no
+        remaining clause contains a literal Q r.D (e.g. because role elimination deleted it).
+        Deleting clauses can make further definers unreferenced, so repeat. Referenced
+        definers are taken from the edges, not from the nodes (HALP keeps isolated nodes)."""
+        H = self.sub_H
+        while True:
+            referenced = set()
+            for e in H.get_hyperedge_id_set():
+                for n in H.get_hyperedge_head(e):
+                    if isinstance(n, frozenset):
+                        referenced.add(H.get_role_and_definer(n)[0])
+            delete = {e for e in H.get_hyperedge_id_set()
+                      if any(H.is_definer(n) and n not in referenced for n in H.get_hyperedge_tail(e))}
+            if not delete:
+                return
+            for e in delete:
+                H.remove_hyperedge(e)
+
     def mapback2sub_ont(self):
         con = 'Final'
         pre_edges = [f"sub:{e}" for e in self.sub_H.get_hyperedge_id_set()]
@@ -266,10 +287,14 @@ class traversalH(resolution):
 
         # roles outside the signature that occur in the star module (role literals Q r.D are
         # always positive, i.e. in the heads); D_Sigma(O) is computed for these roles
-        rolesInStarModule = set([])
+        # Def. 4 (i): only the role literals of clauses in cl_Sigma(O) (the clauses kept by
+        # renew_subH) can be premises of the role elimination
+        self.cl_sigma_role_literals = set([])
         for e_id in available_edges_star:
-            rolesInStarModule.update(self.get_role(n) for n in self.get_hyperedge_head(e_id)
-                                     if isinstance(n, frozenset))
+            if not any(self.Rol_D_parents_all_not_in_Sig(n) for n in self.get_hyperedge_tail(e_id)):
+                self.cl_sigma_role_literals.update(n for n in self.get_hyperedge_head(e_id)
+                                                   if isinstance(n, frozenset))
+        rolesInStarModule = {self.get_role(n) for n in self.cl_sigma_role_literals}
         rolesInStarModule -= set(self.signature_r)
 
         flag_Sr = self.compute_Sr(available_edges_star, rolesInStarModule)
@@ -291,6 +316,8 @@ class traversalH(resolution):
         if not flag_success:
             raise GeMoTimeout("time out in computing the concept elimination step")
 
+        self.delete_unreferenced_definers()
+
         size_gm, len_gm, max_gm = self.sub_H.getLength()
         if path_gm:
             # gm_Sigma(O) of Theorem 4: definers replaced by C_D, no optimisation
@@ -298,7 +325,11 @@ class traversalH(resolution):
 
         # optimization step
         self.D_ELim()
-        size_gm_new, len_gm_new, max_gm_new = self.D_prop()
+        self.D_prop()
+        # Thm. 5: Op1/Op2 are followed by the processing of Thm. 4, including the deletion of
+        # subsumed axioms (conD-Elim may derive C <= bot, D-Prop may weaken restrictions)
+        self.sub_H.deleteRedundantEdges()
+        size_gm_new, len_gm_new, max_gm_new = self.sub_H.getLength()
 
         len_DefinersLeft = len({n for n in self.sub_H.get_node_set() if isinstance(n, str) and n[0] == 'D'})
 
@@ -333,18 +364,21 @@ class traversalH(resolution):
         ignored; they are returned for reporting. aliases maps a name to the name used for
         it in the clauses (class names renamed by api.escape_clashing_names)."""
         aliases = aliases or {}
-        with open(path_sig, 'r', encoding='utf-8') as f:
-            lines = f.read().splitlines()
+        with open(path_sig, 'r', encoding='utf-8-sig') as f:
+            lines = re.split(r"\r\n|\n|\r", f.read())
 
         concepts, roles, unknown = set(), set(), []
         for i, line in enumerate(lines):
-            for name in line.split():
+            for name in re.split(r"[ \t\f\v]+", line):
+                if not name:
+                    continue
                 if name.startswith('<') and name.endswith('>'):
                     name = name[1:-1]
-                name = aliases.get(name, name)
-                is_c, is_r = name in self.concepts2id, name in self.roles2id
+                # the class renaming of escape_clashing_names applies to classes only
+                c_name = aliases.get(name, name)
+                is_c, is_r = c_name in self.concepts2id, name in self.roles2id
                 if is_c and (i != 1 or not is_r):
-                    concepts.add(self.concepts2id[name])
+                    concepts.add(self.concepts2id[c_name])
                 elif is_r:
                     roles.add(self.roles2id[name])
                 elif name not in (OWL_THING, OWL_NOTHING, "owl:Thing", "owl:Nothing"):

@@ -31,6 +31,9 @@ public final class GemoJob {
 
     private final GemoSettings settings;
     private volatile ProcessRunner runner;
+    /** Set by {@link #cancel()}; also stops a run that has not started its process yet. */
+    private final java.util.concurrent.atomic.AtomicBoolean cancelled =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     public GemoJob(GemoSettings settings) {
         this.settings = settings.copy();
@@ -63,6 +66,9 @@ public final class GemoJob {
         Path ont = workDir.resolve("ontology.owl");
         Path sig = workDir.resolve("signature.txt");
         Path out = Files.createDirectories(workDir.resolve("out"));
+        if (cancelled.get()) {
+            return GemoResult.cancelledBeforeStart();
+        }
         log.onLine("[plugin] exporting the active ontology to " + ont);
         exportOntology(ontology, ont);
         Files.write(sig, SignatureFile.render(concepts, roles).getBytes(StandardCharsets.UTF_8));
@@ -71,15 +77,35 @@ public final class GemoJob {
 
     /** Runs GeMo on files that already exist (used by tests and by {@link #run}). */
     public GemoResult runFiles(Path ont, Path sig, Path out, ProcessRunner.LineListener log) throws Exception {
+        if (cancelled.get()) {
+            return GemoResult.cancelledBeforeStart();
+        }
+        // results of an earlier run in the same directory must never be shown as this run's
+        for (String f : new String[] {GemoCommand.SUMMARY, GemoCommand.GM_STAR, GemoCommand.DM, GemoCommand.GM}) {
+            Files.deleteIfExists(out.resolve(f));
+        }
         List<String> cmd = GemoCommand.build(settings, ont, sig, out);
         log.onLine("[plugin] " + String.join(" ", cmd));
         Path cwd = settings.gemoHome == null || settings.gemoHome.trim().isEmpty() ? out
                 : Path.of(settings.gemoHome.trim());
-        runner = new ProcessRunner(cmd, cwd, GemoCommand.environment(settings, System.getenv()));
+        // GeMo's temporary files go to a directory inside out, so that they are removed with
+        // the job directory even if the process is killed
+        Path tmp = Files.createDirectories(out.resolve("tmp"));
+        Map<String, String> env = new java.util.HashMap<>(GemoCommand.environment(settings, System.getenv()));
+        env.put("TMPDIR", tmp.toString());
+        env.put("TEMP", tmp.toString());
+        env.put("TMP", tmp.toString());
+        ProcessRunner pr = new ProcessRunner(cmd, cwd, env);
+        runner = pr;
+        if (cancelled.get()) {  // cancel() may have run before the runner was published
+            return GemoResult.cancelledBeforeStart();
+        }
         long hard = settings.timeoutSeconds > 0 ? settings.timeoutSeconds + 120L : 0L;
-        ProcessRunner.Result r = runner.run(log, hard);
+        ProcessRunner.Result r = pr.run(log, hard);
 
         GemoResult res = new GemoResult();
+        res.dmRequested = settings.deductiveModule;
+        res.gmRequested = settings.generalModule;
         res.exitCode = r.exitCode;
         res.cancelled = r.cancelled;
         res.killed = r.timedOut;
@@ -94,6 +120,7 @@ public final class GemoJob {
     }
 
     public void cancel() {
+        cancelled.set(true);
         ProcessRunner r = runner;
         if (r != null) {
             r.cancel();
@@ -131,6 +158,15 @@ public final class GemoJob {
         public Path gmStar;
         public Path dm;
         public Path gm;
+        boolean dmRequested;
+        boolean gmRequested;
+
+        static GemoResult cancelledBeforeStart() {
+            GemoResult r = new GemoResult();
+            r.cancelled = true;
+            r.exitCode = -1;
+            return r;
+        }
 
         public String status() {
             if (cancelled) {
@@ -140,14 +176,19 @@ public final class GemoJob {
                 return "killed";
             }
             Object s = summary == null ? null : summary.get("status");
-            if (s != null) {
+            if (s != null && (exitCode == 0 || !"ok".equals(s.toString()))) {
                 return s.toString();
             }
-            return exitCode == 0 ? "ok" : "error (exit code " + exitCode + ")";
+            if (exitCode != 0) {
+                return "error (exit code " + exitCode + ")";
+            }
+            return "error (no summary written)";
         }
 
+        /** True only if GeMo exited normally, reported "ok" and wrote every requested file. */
         public boolean ok() {
-            return "ok".equals(status()) && gmStar != null;
+            return exitCode == 0 && "ok".equals(status()) && gmStar != null
+                    && (!dmRequested || dm != null) && (!gmRequested || gm != null);
         }
     }
 }

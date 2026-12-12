@@ -17,6 +17,7 @@ import concurrent.futures as cf
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,13 +28,23 @@ JAR = os.path.join(ROOT, "gemo", "jars", "Ont2clauses.jar")
 
 
 def compile_oracle():
-    out = os.path.join(tempfile.gettempdir(), "gemo-oracle-classes")
-    cls = os.path.join(out, "GeMoOracle.class")
+    """Compile the oracle into a cache directory keyed by the hash of its source and of the jar,
+    so that different checkouts or versions never share stale classes."""
+    import hashlib
     src = os.path.join(HERE, "oracle", "GeMoOracle.java")
-    if not os.path.exists(cls) or os.path.getmtime(cls) < os.path.getmtime(src):
-        os.makedirs(out, exist_ok=True)
-        subprocess.run(["javac", "-nowarn", "-cp", JAR, "-d", out, src], check=True,
+    digest = hashlib.sha256()
+    for path in (src, JAR):
+        with open(path, "rb") as f:
+            digest.update(f.read())
+    out = os.path.join(tempfile.gettempdir(), "gemo-oracle-" + digest.hexdigest()[:16])
+    if not os.path.exists(os.path.join(out, "GeMoOracle.class")):
+        build = tempfile.mkdtemp(prefix="gemo-oracle-build-")
+        subprocess.run(["javac", "-nowarn", "-cp", JAR, "-d", build, src], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            os.replace(build, out)  # atomic publication
+        except OSError:  # published concurrently by another run
+            shutil.rmtree(build, ignore_errors=True)
     return out
 
 
@@ -66,13 +77,14 @@ def run_case(owl, args, classes):
         err = p.stderr.decode("utf-8", "replace")[-600:]
         code = p.returncode
     except subprocess.TimeoutExpired:
-        return {"case": name, "status": "hard-timeout"}
+        return {"case": name, "status": "hard-timeout", "work": work}
     rec = {"case": name, "exit": code}
     if os.path.exists(summ):
         rec["summary"] = json.load(open(summ))
     if code != 0 or not os.path.exists(gm):
         rec["status"] = "timeout" if code == 3 else "crash"
         rec["stderr"] = err
+        rec["work"] = work  # kept for inspection
         return rec
     rec["gm_star"] = oracle(classes, owl, gm, sig)
     if args.dm:
@@ -95,7 +107,6 @@ def run_case(owl, args, classes):
             bad.append(f"{k}:lethe_missing")
     rec["status"] = "FAIL " + ",".join(bad) if bad else "ok"
     if not bad:
-        import shutil
         shutil.rmtree(work, ignore_errors=True)
     else:
         rec["work"] = work
@@ -116,15 +127,24 @@ def main():
     args = ap.parse_args()
 
     case_dir = args.cases
+    generated_dir = None
     if args.generate:
-        case_dir = case_dir or tempfile.mkdtemp(prefix="gemo-cases-")
+        if not case_dir:
+            case_dir = generated_dir = tempfile.mkdtemp(prefix="gemo-cases-")
         gen = [sys.executable, os.path.join(HERE, "gen_random.py"), case_dir, str(args.generate), str(args.seed)]
         if args.short_names:
             gen.append("--short-names")
         subprocess.run(gen, check=True)
+    if not case_dir or not os.path.isdir(case_dir):
+        sys.exit(f"run_suite: no such case directory: {case_dir}")
     owls = sorted(glob.glob(os.path.join(case_dir, "*.owl")),
                   key=lambda p: (len(p), p))
-    owls = [o for o in owls if os.path.exists(os.path.splitext(o)[0] + ".sig")]
+    unpaired = [o for o in owls if not os.path.exists(os.path.splitext(o)[0] + ".sig")]
+    if unpaired:
+        print("run_suite: ignoring .owl files without a .sig: " + " ".join(unpaired), file=sys.stderr)
+    owls = [o for o in owls if o not in unpaired]
+    if not owls:
+        sys.exit(f"run_suite: no CASE.owl/CASE.sig pairs in {case_dir}")
     classes = compile_oracle()
 
     results = []
@@ -142,7 +162,13 @@ def main():
         with open(args.out, "w") as f:
             for r in results:
                 f.write(json.dumps(r) + "\n")
-    return 0 if counts.get("ok", 0) == len(results) else 1
+    all_ok = counts.get("ok", 0) == len(results)
+    if generated_dir:
+        if all_ok:
+            shutil.rmtree(generated_dir, ignore_errors=True)
+        else:
+            print(f"generated cases kept in {generated_dir}")
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

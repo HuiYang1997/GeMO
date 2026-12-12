@@ -15,61 +15,35 @@ def trans_back(axioms):
 
 
 def unfold(dic, type=None, out=None):
-    '''
-    :param dic: input dictionary
-    :param type: if type is true, we do not include the initial edges in the graph
-    :param out: if out is true, then we the set of nodes A is connected to is collect in a list
-    :return: unfolded dictionary
-    '''
+    """Transitive closure of the relation dic (key -> iterable of successors): result[k] = all
+    nodes reachable from k (type: without the direct successors' own entry, i.e. only nodes
+    reached through keys of dic). Iterative (no recursion limit); a key on a cycle gets the
+    nodes reachable from it."""
     result_dic = {}
-    current_key = set([])
-    calculated_key = set([])
-    flag_loop = False
-
-    def unfold_A(k):
-        nonlocal result_dic, current_key, flag_loop, calculated_key, dic
-        if k in result_dic:
-            return set(result_dic[k])
-        else:
-            current_key.add(k)
-            calculated_key.add(k)
-            if type:
-                result = set([])
-            else:
-                result = set(dic[k])
+    for root in dic:
+        if root in result_dic:
+            continue
+        # iterative DFS computing the closure of each key after its successors (post-order)
+        stack, on_stack = [(root, iter(list(dic[root])))], {root}
+        while stack:
+            k, it = stack[-1]
+            n = next(it, None)
+            if n is not None:
+                if n != k and n in dic and n not in result_dic and n not in on_stack:
+                    on_stack.add(n)
+                    stack.append((n, iter(list(dic[n]))))
+                continue
+            stack.pop()
+            on_stack.discard(k)
+            result = set() if type else set(dic[k])
             for n in dic[k]:
                 if n == k:
                     continue
-                # print(n)
-                if n in current_key:
-                    flag_loop = True
-                    # print(current_key)
-                    continue
-                if n in calculated_key:
-                    if n in result_dic:
-                        result.update(result_dic[n])
-                    continue
+                if n in result_dic:
+                    result.update(result_dic[n])
                 elif n not in dic:
                     result.add(n)
-                else:
-                    result.update(unfold_A(n))
-            current_key.remove(k)
-            if not current_key:
-                flag_loop = False
-                calculated_key = set([])
-            if not flag_loop:
-                if out:
-                    result_dic[k] = list(result)
-                else:
-                    result_dic[k] = result
-            # return list(result)
-            return result
-
-    for k in dic:
-        assert current_key == set([])
-        assert calculated_key == set([])
-        assert flag_loop == False
-        unfold_A(k)
+            result_dic[k] = list(result) if out else result
     return result_dic
 
 

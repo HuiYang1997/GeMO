@@ -7,14 +7,42 @@ import java.util.List;
 
 /**
  * Renders a signature in the format read by GeMo: the first line holds the concept names, the
- * second line the role names, names separated by single spaces. Names are full IRIs.
+ * second line the role names, names separated by single spaces. Names are full IRIs. GeMo
+ * separates names by the ASCII characters space, tab, form feed and vertical tab only (other
+ * Unicode spaces, e.g. U+00A0, may occur in IRIs), and lines by CR / LF.
  */
 public final class SignatureFile {
 
     private SignatureFile() {
     }
 
-    /** @throws IllegalArgumentException if a name is empty or contains whitespace */
+    /** True for the characters that separate names or lines in GeMo's signature format. */
+    public static boolean isSeparator(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000B';
+    }
+
+    /** Splits text into names at the separators of the signature format. */
+    public static List<String> tokens(String text) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (isSeparator(c)) {
+                if (cur.length() > 0) {
+                    out.add(cur.toString());
+                    cur.setLength(0);
+                }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (cur.length() > 0) {
+            out.add(cur.toString());
+        }
+        return out;
+    }
+
+    /** @throws IllegalArgumentException if a name is empty or contains a separator */
     public static String render(Collection<String> concepts, Collection<String> roles) {
         return line(concepts, "concept") + "\n" + line(roles, "role") + "\n";
     }
@@ -26,7 +54,7 @@ public final class SignatureFile {
                 throw new IllegalArgumentException("Empty " + kind + " name in the signature.");
             }
             for (int i = 0; i < n.length(); i++) {
-                if (Character.isWhitespace(n.charAt(i))) {
+                if (isSeparator(n.charAt(i))) {
                     throw new IllegalArgumentException(
                             "The " + kind + " name '" + n + "' contains whitespace, which GeMo's signature format does not allow.");
                 }

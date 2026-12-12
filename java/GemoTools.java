@@ -16,6 +16,7 @@ import org.semanticweb.owlapi.model.OWLClass;
 import org.semanticweb.owlapi.model.OWLEntity;
 import org.semanticweb.owlapi.model.OWLOntology;
 import org.semanticweb.owlapi.model.OWLOntologyManager;
+import org.semanticweb.owlapi.model.parameters.Imports;
 import org.semanticweb.owlapi.util.OWLEntityRenamer;
 
 /**
@@ -38,9 +39,10 @@ import org.semanticweb.owlapi.util.OWLEntityRenamer;
  *
  * The normaliser prints class names and its own definers (_D1) and role literals (Er._D1) in
  * one text format, so a class whose IRI looks like one of these (for example the relative IRI
- * _D1) cannot be told apart from them. If ONTOLOGY has such classes, they are renamed to
- * urn:gemo:escaped:N, the result is written to OUT (OWL functional syntax) and every renaming
- * to OUT.map as a line "urn:gemo:escaped:N TAB original-IRI". Otherwise nothing is written.
+ * _D1) cannot be told apart from them. If the imports closure of ONTOLOGY has such classes, they
+ * are renamed to fresh IRIs urn:gemo:escaped:N (not used in the ontology), the flattened result is
+ * written to OUT (OWL functional syntax), and every renaming is written to OUT.map as a line
+ * "urn:gemo:escaped:N TAB original-IRI". OUT.map is always written (empty if nothing is renamed).
  */
 public class GemoTools {
 
@@ -59,9 +61,11 @@ public class GemoTools {
         outDir.mkdirs();
         OWLOntologyManager man = OWLManager.createOWLOntologyManager();
         OWLOntology ont = man.loadOntologyFromOntologyDocument(ontology);
+        // logical axioms of the imports closure, with their annotations: the whole-ontology
+        // normaliser follows imports too, and dm must consist of axioms exactly as in O
         List<OWLAxiom> axioms = new ArrayList<>();
-        for (OWLAxiom ax : ont.getLogicalAxioms()) {
-            axioms.add(ax.getAxiomWithoutAnnotations());
+        for (OWLAxiom ax : ont.getLogicalAxioms(Imports.INCLUDED)) {
+            axioms.add(ax);
         }
         Collections.sort(axioms, Comparator.comparing(Object::toString));
         for (int i = 0; i < axioms.size(); i++) {
@@ -86,29 +90,70 @@ public class GemoTools {
     static void escape(File ontology, File out) throws Exception {
         OWLOntologyManager man = OWLManager.createOWLOntologyManager();
         OWLOntology ont = man.loadOntologyFromOntologyDocument(ontology);
+        // the mapping file is always written (empty = nothing renamed), so a caller can never
+        // pick up the result of an earlier run
+        File mapFile = new File(out.getPath() + ".map");
+        out.delete();
         List<OWLClass> clashing = new ArrayList<>();
-        for (OWLClass c : ont.getClassesInSignature()) {
+        for (OWLClass c : ont.getClassesInSignature(Imports.INCLUDED)) {
             if (CLASHES.matcher(c.getIRI().toString()).matches()) {
                 clashing.add(c);
             }
         }
         if (clashing.isEmpty()) {
+            try (PrintWriter w = new PrintWriter(mapFile, StandardCharsets.UTF_8.name())) {
+                w.print("");
+            }
             return;
+        }
+        // every IRI already used in the imports closure (entities of any type, annotation subjects
+        // and values): the aliases must be fresh, otherwise a renamed class would be merged with an
+        // existing entity, and the restoration, which rewrites every alias IRI, would rename it too
+        java.util.Set<String> occupied = new java.util.HashSet<>();
+        for (OWLEntity e : ont.getSignature(Imports.INCLUDED)) {
+            occupied.add(e.getIRI().toString());
+        }
+        for (OWLAxiom ax : ont.getAxioms(Imports.INCLUDED)) {
+            if (ax instanceof org.semanticweb.owlapi.model.OWLAnnotationAssertionAxiom) {
+                org.semanticweb.owlapi.model.OWLAnnotationAssertionAxiom a =
+                        (org.semanticweb.owlapi.model.OWLAnnotationAssertionAxiom) ax;
+                if (a.getSubject() instanceof IRI) {
+                    occupied.add(a.getSubject().toString());
+                }
+                a.getValue().asIRI().ifPresent(i -> occupied.add(i.toString()));
+            }
+            for (org.semanticweb.owlapi.model.OWLAnnotation an : ax.getAnnotations()) {
+                an.getValue().asIRI().ifPresent(i -> occupied.add(i.toString()));
+            }
         }
         Collections.sort(clashing, Comparator.comparing(c -> c.getIRI().toString()));
         java.util.Map<OWLEntity, IRI> renaming = new java.util.HashMap<>();
         StringBuilder mapping = new StringBuilder();
-        for (int i = 0; i < clashing.size(); i++) {
-            IRI fresh = IRI.create("urn:gemo:escaped:" + (i + 1));
-            renaming.put(clashing.get(i), fresh);
-            mapping.append(fresh).append('\t').append(clashing.get(i).getIRI()).append('\n');
+        int next = 1;
+        for (OWLClass c : clashing) {
+            String candidate;
+            do {
+                candidate = "urn:gemo:escaped:" + (next++);
+            } while (occupied.contains(candidate));
+            occupied.add(candidate);
+            IRI fresh = IRI.create(candidate);
+            renaming.put(c, fresh);
+            mapping.append(fresh).append('\t').append(c.getIRI()).append('\n');
+        }
+        // flatten the imports closure so that imported occurrences are renamed as well
+        if (!ont.getImports().isEmpty()) {
+            OWLOntology flat = man.createOntology();
+            for (OWLAxiom ax : ont.getAxioms(Imports.INCLUDED)) {
+                man.addAxiom(flat, ax);
+            }
+            ont = flat;
         }
         OWLEntityRenamer renamer = new OWLEntityRenamer(man, Collections.singleton(ont));
         man.applyChanges(renamer.changeIRI(renaming));
         try (OutputStream o = new FileOutputStream(out)) {
             man.saveOntology(ont, new FunctionalSyntaxDocumentFormat(), o);
         }
-        try (PrintWriter w = new PrintWriter(new File(out.getPath() + ".map"), StandardCharsets.UTF_8.name())) {
+        try (PrintWriter w = new PrintWriter(mapFile, StandardCharsets.UTF_8.name())) {
             w.print(mapping);
         }
     }

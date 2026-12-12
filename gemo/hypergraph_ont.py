@@ -24,11 +24,29 @@ CLAUSES_JAR = os.path.join(_JAR_DIR, "Ont2clauses.jar")
 JAVA = os.environ.get("GEMO_JAVA", "java")
 
 
+_LAYOUT = " \t\r\n"
+
+
+class JavaTimeout(Exception):
+    """A bundled jar did not finish within the remaining time budget."""
+
+
+def remaining(deadline):
+    import time
+    return None if deadline is None else deadline - time.time()
+
+
 def run_java(args, timeout=None):
     # run one of the bundled jars; raise an error if it fails (the prototype used
     # os.system and ignored failures)
-    command = [JAVA] + (["-jar"] if args[0].endswith(".jar") else []) + list(args)
-    proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    command = [JAVA, "-Dfile.encoding=UTF-8"] + (["-jar"] if args[0].endswith(".jar") else []) + list(args)
+    if timeout is not None and timeout <= 0:
+        raise JavaTimeout("time limit reached")
+    try:
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # subprocess.run has killed and reaped the child
+        raise JavaTimeout("time limit reached")
     if proc.returncode != 0:
         tail = proc.stdout.decode("utf-8", "replace")[-2000:]
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(command)}\n{tail}")
@@ -115,7 +133,7 @@ class Hypergraph_ont(DirectedHypergraph):
         self.sig_c = set([])
         self.current_r = set([])
 
-        self.D2CD = {}  # C : [C_D, len(C_D)]
+        self.D2CD = LazyCD()  # D : (C_D, len(C_D)), C_D rendered on first use
 
         self.axiom2e_id = {}
 
@@ -155,16 +173,18 @@ class Hypergraph_ont(DirectedHypergraph):
     def load_one_line(self, line):
         # Transform a clause, e.g. "[+Er._D2, +Er._D4, -A1]", to a hyperedge (tail, head).
         # Returns None for empty lines.
-        body = line.strip()
+        # strip only the ASCII layout of the clause format: IRIs may contain other
+        # characters that str.strip() removes (e.g. U+00A0)
+        body = line.strip(_LAYOUT)
         if not body:
             return None
         if body[0] != '[' or body[-1] != ']':
             raise ValueError(f"unexpected clause line: {line!r}")
-        body = body[1:-1].strip()
+        body = body[1:-1].strip(_LAYOUT)
         tail, head = set([]), set([])
         tautology = False
         for element in (body.split(", ") if body else []):
-            element = element.strip()
+            element = element.strip(_LAYOUT)
             if element[0] == "-":
                 flag_neg = True
             else:
@@ -282,7 +302,7 @@ class Hypergraph_ont(DirectedHypergraph):
     def load(self, file):
         # creat the hypergraph of ontology from clauses
         clauses = []
-        with open(file, 'r') as f:
+        with open(file, 'r', encoding='utf-8') as f:
             for line in f:
                 parsed = self.load_one_line(line)
                 if parsed is None:
@@ -538,7 +558,7 @@ class Hypergraph_ont(DirectedHypergraph):
 
         if type == 'idForm':
             self.axiom2e_id = {}
-        with open(path_ont, 'w') as f:
+        with open(path_ont, 'w', encoding='utf-8') as f:
             f.write("Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n"
                     "Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)\n"
                     "Prefix(xml:=<http://www.w3.org/XML/1998/namespace>)\n"
@@ -572,7 +592,7 @@ class Hypergraph_ont(DirectedHypergraph):
             self.hypergraph2ont(path_ont)
 
         # write signature
-        with open(path_sig, 'w') as f1:
+        with open(path_sig, 'w', encoding='utf-8') as f1:
             f1.write("concepts [\n")
             for c in sorted(str(c) for c in sig_c):
                 f1.write(c + '\n')
@@ -583,11 +603,12 @@ class Hypergraph_ont(DirectedHypergraph):
 
         if os.path.exists(path_module):
             os.remove(path_module)
-        run_java([LOCALITY_JAR, "--ontology", path_ont, "--sig", path_sig, "--output", path_module])
+        run_java([LOCALITY_JAR, "--ontology", path_ont, "--sig", path_sig, "--output", path_module],
+                 timeout=remaining(getattr(self, "deadline", None)))
 
         # load_locality_module
         Pe_star = set([])
-        with open(path_module, 'r') as f:
+        with open(path_module, 'r', encoding='utf-8') as f:
             for line in f.readlines():
                 line = line.strip()
                 if not line:
@@ -599,73 +620,56 @@ class Hypergraph_ont(DirectedHypergraph):
         return Pe_star
 
     def unfold_D(self, D):
-        if not self.has_node(D):
-            self.D2CD[D] = ("owl:Thing", 1)
-            return "owl:Thing", 1
+        """Record C_D for the definer D (and the definers below it), rebuilt from the clauses
+        not D u C of D: one conjunct per clause, a tuple of rendered literals and (quantifier,
+        role, child definer) triples. Only |C_D| is computed here; the string is rendered when
+        first needed (LazyCD), since C_D can be exponentially larger than cl(O) and most of
+        them are never used. Definers are processed child first, without recursion."""
+        table = self.D2CD
+        if D in table.lengths:
+            return table.lengths[D]
+        order, stack, seen = [], [(D, False)], set()
+        while stack:
+            d, done = stack.pop()
+            if done:
+                order.append(d)
+                continue
+            if d in seen or d in table.lengths:
+                continue
+            seen.add(d)
+            stack.append((d, True))
+            if self.has_node(d):
+                for e_id in self.get_forward_star(d):
+                    for n in self.get_hyperedge_head(e_id):
+                        if isinstance(n, frozenset):
+                            D_next, _ = self.get_role_and_definer(n)
+                            if D_next not in seen and D_next not in table.lengths:
+                                stack.append((D_next, False))
+        for d in order:
+            conjuncts = []
+            if self.has_node(d):
+                for e_id in self.get_forward_star(d):
+                    parts = []
+                    for n in self.get_hyperedge_tail(e_id):
+                        if n != d and n != 0:
+                            assert isinstance(n, int)
+                            parts.append(f"(not <{self.id2concept[n]}>)")
+                    for n in self.get_hyperedge_head(e_id):
+                        if isinstance(n, int):
+                            if n != -1:
+                                parts.append(f"<{self.id2concept[n]}>")
+                        else:
+                            assert isinstance(n, frozenset)
+                            D_next, r = self.get_role_and_definer(n)
+                            parts.append(('some' if 'E' in n else 'all', self.role_name(r), D_next))
+                    conjuncts.append(tuple(parts))
+            table.define(d, conjuncts)
+            log("D and |C_D|:", d, table.lengths[d])
+        return table.lengths[D]
 
-        if D in self.D2CD:
-            return self.D2CD[D][0], self.D2CD[D][1]
-
-        list_conjunctions, len_CD = [], 0
-        edgesFromD = self.get_forward_star(D)
-        for e_id in edgesFromD:
-            list_disjunctions = []
-            head = self.get_hyperedge_head(e_id)
-            tail = self.get_hyperedge_tail(e_id)
-
-            # include \neg A if A is in head of e and A is not a definer
-            for n in tail:
-                if n != D and n != 0:
-                    assert isinstance(n, int)
-                    list_disjunctions.append(f"(not <{self.id2concept[n]}>)")
-                    len_CD += 1
-
-            # include all node in tail
-            for n in head:
-                if isinstance(n, int):
-                    # n is an atomic concept
-                    if n != -1:
-                        list_disjunctions.append(f"<{self.id2concept[n]}>")
-                        len_CD += 1
-                else:
-                    # n is Qr.D_next
-                    assert isinstance(n, frozenset)
-                    D_next, r = self.get_role_and_definer(n)
-                    CD_next, len_CD_next = self.unfold_D(D_next)
-                    len_CD += len_CD_next + 1
-                    if 'E' in n:
-                        list_disjunctions.append(f"(some <{self.role_name(r)}> {CD_next})")
-                    else:
-                        assert 'A' in n
-                        list_disjunctions.append(f"(all <{self.role_name(r)}> {CD_next})")
-
-            # record the disjunction corresponding to edge e
-            if len(list_disjunctions) == 0:
-                # the clause is \neg D (i.e. D \sqsubseteq \bot): C_D is unsatisfiable
-                disjunction_e = "owl:Nothing"
-                len_CD += 1
-            elif len(list_disjunctions) == 1:
-                disjunction_e = list_disjunctions[0]
-            else:
-                disjunction_e = f"(or {' '.join(list_disjunctions)})"
-
-            list_conjunctions.append(disjunction_e)
-
-        if "owl:Nothing" in list_conjunctions:
-            list_conjunctions = ["owl:Nothing"]
-        list_conjunctions.sort()
-        if len(list_conjunctions) == 0:
-            CD = "owl:Thing"
-            len_CD = 1
-        elif len(list_conjunctions) == 1:
-            CD = list_conjunctions[0]
-        else:
-            CD = f"(and {' '.join(list_conjunctions)})"
-
-        self.D2CD[D] = (CD, len_CD)
-        assert len_CD >= 1
-        log("D and C_D:", D, CD, len_CD)
-        return CD, len_CD
+    def _cd_length(self, D):
+        # |C_D| without rendering C_D
+        return self.D2CD.lengths[D]
 
     def getedgelength(self, e_id):
         len_e = 0
@@ -673,18 +677,14 @@ class Hypergraph_ont(DirectedHypergraph):
         # compute length of head
         for n in self.get_hyperedge_head(e_id):
             if isinstance(n, str):
-                # n is a definer
+                # concept rendered by conD-Elim / D-Prop, not a definer
                 assert n[0] != 'D'
-                len_e += len(n.split('<')) - 1
-                if "owl:Nothing" in n:
-                    len_e += 1
-                if "owl:Thing" in n:
-                    len_e += 1
+                len_e += rendered_length(n)
             elif isinstance(n, frozenset):
                 len_e += 1
                 definer, _ = self.get_role_and_definer(n)
-                assert self.D2CD[definer][1] >= 1
-                len_e += self.D2CD[definer][1]
+                assert self._cd_length(definer) >= 1
+                len_e += self._cd_length(definer)
             else:
                 # n is an atomic concept
                 len_e += 1
@@ -695,17 +695,16 @@ class Hypergraph_ont(DirectedHypergraph):
                 # n is atomic concept
                 len_e += 1
             elif isinstance(n, str):
-                # n is concept generated by D-prop
                 if n[0] == 'D':
-                    assert self.D2CD[n][1] >= 1
-                    len_e += self.D2CD[n][1]
+                    assert self._cd_length(n) >= 1
+                    len_e += self._cd_length(n)
                 else:
-                    len_e += len(n.split('<')) - 1
+                    len_e += rendered_length(n)
             else:
                 # n is Qr.D_next
                 D, _ = self.get_role_and_definer(n)
-                assert self.D2CD[D][1] >= 1
-                len_e += self.D2CD[D][1] + 1
+                assert self._cd_length(D) >= 1
+                len_e += self._cd_length(D) + 1
 
         return len_e
 
@@ -747,3 +746,121 @@ class Hypergraph_ont(DirectedHypergraph):
             sumLenEdge += len_e_id
 
         return len(edges), sumLenEdge, max_length
+
+
+_IRI = re.compile(r"<[^>]*>")
+_CONSTANT = re.compile(r"(?<![\w:])owl:(?:Thing|Nothing)(?![\w:])")
+
+
+def rendered_length(text):
+    """Length (paper, Section 2) of a concept in the lisp-like syntax of render_concept: every
+    concept or role name (written <IRI>) counts 1, and every occurrence of owl:Thing or
+    owl:Nothing outside an IRI counts 1; connectives and negation count 0."""
+    names = len(_IRI.findall(text))
+    return names + len(_CONSTANT.findall(_IRI.sub(" ", text)))
+
+
+class LazyCD(dict):
+    """Map definer D -> (C_D, |C_D|) whose strings are rendered on first access.
+    unfold_D stores, for every definer, its conjuncts (one per clause with not-D) as tuples of
+    rendered literals and (quantifier, role, child definer) triples. Disjuncts shared by all
+    conjuncts are factored out: (C u E_1) n ... n (C u E_n) is written C u (E_1 n ... n E_n), and
+    as C alone if some E_i is empty, so a child restriction that the clausifier copies into many
+    CNF clauses of its parent is written once. |C_D| is the length of this rendering, computed
+    without rendering. The stored data never changes afterwards, so copies may share it."""
+
+    def __init__(self):
+        super().__init__()
+        self.conjuncts = {}
+        self.lengths = {}
+
+    @staticmethod
+    def factor(conjuncts):
+        """('nothing'|'thing', None), ('and', [frozenset of parts]) or
+        ('or', (common parts, [frozenset of remaining parts]))."""
+        if any(not parts for parts in conjuncts):
+            return 'nothing', None
+        if not conjuncts:
+            return 'thing', None
+        sets = list(dict.fromkeys(frozenset(parts) for parts in conjuncts))
+        common = frozenset.intersection(*sets) if len(sets) > 1 else frozenset()
+        if not common:
+            return 'and', sets
+        rests = [x - common for x in sets]
+        if any(not x for x in rests):
+            # one clause is the common part alone: it implies all the others
+            return 'or', (common, [])
+        return 'or', (common, rests)
+
+    def define(self, D, conjuncts):
+        self.conjuncts[D] = conjuncts
+
+        def plen(p):
+            return 1 if isinstance(p, str) else self.lengths[p[2]] + 1
+
+        kind, data = self.factor(conjuncts)
+        if kind in ('nothing', 'thing'):
+            length = 1
+        elif kind == 'and':
+            length = sum(plen(p) for x in data for p in x)
+        else:
+            common, rests = data
+            length = sum(plen(p) for p in common) + sum(plen(p) for x in rests for p in x)
+        self.lengths[D] = length
+
+    def __contains__(self, D):
+        return D in self.lengths or dict.__contains__(self, D)
+
+    def __getitem__(self, D):
+        if not dict.__contains__(self, D):
+            if D not in self.lengths:
+                raise KeyError(D)
+            # render the definers below D first (child first, without recursion)
+            order, stack, seen = [], [(D, False)], set()
+            while stack:
+                d, done = stack.pop()
+                if done:
+                    order.append(d)
+                    continue
+                if d in seen or dict.__contains__(self, d):
+                    continue
+                seen.add(d)
+                stack.append((d, True))
+                for parts in self.conjuncts[d]:
+                    for p in parts:
+                        if not isinstance(p, str):
+                            stack.append((p[2], False))
+            for d in order:
+                dict.__setitem__(self, d, (self._render(d), self.lengths[d]))
+        return dict.__getitem__(self, D)
+
+    def get(self, D, default=None):
+        return self[D] if D in self else default
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def _render(self, D):
+        # the children of D are already rendered (see __getitem__)
+        def lit(p):
+            return p if isinstance(p, str) else f"({p[0]} <{p[1]}> {dict.__getitem__(self, p[2])[0]})"
+
+        def disj(parts):
+            items = sorted(lit(p) for p in parts)
+            return items[0] if len(items) == 1 else f"(or {' '.join(items)})"
+
+        def conj(strs):
+            strs = sorted(set(strs))
+            return strs[0] if len(strs) == 1 else f"(and {' '.join(strs)})"
+
+        kind, data = self.factor(self.conjuncts[D])
+        if kind == 'nothing':
+            return "owl:Nothing"
+        if kind == 'thing':
+            return "owl:Thing"
+        if kind == 'and':
+            return conj(disj(x) for x in data)
+        common, rests = data
+        if not rests:
+            return disj(common)
+        return f"(or {' '.join(sorted(lit(p) for p in common) + [conj(disj(x) for x in rests)])})"
