@@ -5,9 +5,10 @@ from queue import Queue
 from .resolution import subH
 from func_timeout import FunctionTimedOut
 from .horn_encoding import horn_encoding
+from .tools import log
+from .hypergraph_ont import OWL_THING, OWL_NOTHING
 import os
 import time
-from sys import argv
 
 
 class traversalH(resolution):
@@ -38,7 +39,7 @@ class traversalH(resolution):
         assert self.horn_encoding.answer_literals
 
         # preprocessing: compute all set D whose conjunction are empty
-        print("Computing S^r...")
+        log("Computing S^r...")
         for r in rolesInStarModule:
             try:
                 self.extract_Dr(r, self.horn_encoding, edgesInStarModule)
@@ -54,7 +55,7 @@ class traversalH(resolution):
             assert e_id in self.horn_encoding.answer_literals
 
         self.delete_redundant_conjunct()
-        print('resulted numer of conjunction:', len(self.result_conjunctD))
+        log('resulted numer of conjunction:', len(self.result_conjunctD))
         return True
 
     def clear(self):
@@ -80,7 +81,7 @@ class traversalH(resolution):
             for n in self.sub_H.get_hyperedge_head(e):
                 if isinstance(n, frozenset):
                     if self.sub_H.get_role(n) not in self.signature_r:
-                        print(self.sub_H.get_role(n))
+                        log(self.sub_H.get_role(n))
                         return True
 
         return False
@@ -127,9 +128,9 @@ class traversalH(resolution):
                 if hyperedge_id not in Pe:
                     head_nodes = self.get_hyperedge_head(hyperedge_id)
                     tail_nodes = set(self.get_hyperedge_tail(hyperedge_id))
-                    # print(head_nodes, tail_nodes)
+                    # log(head_nodes, tail_nodes)
                     if tail_nodes.issubset(visited_nodes_no_D):
-                        # print('add')
+                        # log('add')
                         Pe.add(hyperedge_id)
 
                         # Traversing a hyperedge in current_node's forward star yields
@@ -169,7 +170,7 @@ class traversalH(resolution):
                 if conjunctD.issubset(set(self.r2non_sig_r[r].keys())):
                     set_conjunctD.add(conjunctD)
 
-        print("conjunct of negative D:", set_conjunctD)
+        log("conjunct of negative D:", set_conjunctD)
 
         return set_conjunctD
 
@@ -205,6 +206,7 @@ class traversalH(resolution):
         self.sub_H.sig_r = self.signature_r
         self.sub_H.sig_c = self.signature_c
         self.sub_H.id2concept = self.id2concept
+        self.sub_H.id2role = self.id2role
         self.sub_H.D2CD = copy.deepcopy(self.D2CD)
 
         # copy hyperedges
@@ -218,17 +220,17 @@ class traversalH(resolution):
 
                 # record the inference
                 new_id = self.sub_H.get_hyperedge_id(e_tail, e_head)
-                print(e_tail, e_head)
+                log(e_tail, e_head)
                 self.sub_H.horn_coding.add_inferences([e], f"sub:{new_id}")
         return
 
     def step_A_Res(self):
-        print(self.signature_c)
+        log(self.signature_c)
         currentEdges = frozenset(self.sub_H.get_hyperedge_id_set())
         try:
             self.sub_H.forget_new(currentEdges, self.signature_c)
         except FunctionTimedOut:
-            print('time out in A-Res')
+            log('time out in A-Res')
             return False
             # return -1, 0, l_star, l_conjunct, l_traversal_1, 0, average_size_axiom_star
         return True
@@ -242,12 +244,12 @@ class traversalH(resolution):
                 new_id = self.sub_H.get_hyperedge_id(conjunctD, {-1})
 
                 # horn-encoding
-                print(conjunctD, set_conjunctD, self.result_conjunctD)
+                log(conjunctD, set_conjunctD, self.result_conjunctD)
                 self.sub_H.horn_coding.add_inferences([frozenset(conjunctD)], f"sub:{new_id}")
                 # if len(conjunctD) == 1:
                 new_edges_id.add(new_id)
-        print("subH r_appear:", len(self.sub_H.r_appeared))
-        print("subH edges:", len(self.sub_H.get_hyperedge_id_set()))
+        log("subH r_appear:", len(self.sub_H.r_appeared))
+        log("subH edges:", len(self.sub_H.get_hyperedge_id_set()))
 
         ## update self.sub_H.D2Qr
         for D in self.D2QrD:
@@ -256,10 +258,10 @@ class traversalH(resolution):
         try:
             self.sub_H.r_Res(new_edges_id)
         except FunctionTimedOut:
-            print('time out in r_Res')
+            log('time out in r_Res')
             return False
 
-        print("new edges:", new_edges_id)
+        log("new edges:", new_edges_id)
 
         # delete edges in D^r_\perp or edges contain role not in signature
         edges_to_delete = {e for e in self.sub_H.get_hyperedge_id_set() if
@@ -333,9 +335,9 @@ class traversalH(resolution):
                 # if not type_delete or self.sub_H.has_node(D):
                 subHDefiners.add(D)
 
-        print("D_prop", len(subHDefiners), len(self.sub_H.sig_r))
+        log("D_prop", len(subHDefiners), len(self.sub_H.sig_r))
         self.sub_H.D_prop(subHDefiners)
-        print(len(self.sub_H.get_backward_star(-1)))
+        log(len(self.sub_H.get_backward_star(-1)))
 
         size_result, len_result, max_len_result = self.sub_H.getLength()
         return size_result, len_result, max_len_result
@@ -347,7 +349,7 @@ class traversalH(resolution):
         # star module
         available_edges_star = self.star_module(self.signature_r, self.signature_c)
         l_star = len(available_edges_star)
-        print("star:", l_star)
+        log("star:", l_star)
 
         rolesInStarModule = set([])
         for e_id in available_edges_star:
@@ -377,7 +379,11 @@ class traversalH(resolution):
         self.sub_H.hypergraph2ont(path_gm, 'gmStar')
         return
 
-    def main(self):
+    def main(self, path_gm_star=None, path_gm=None, path_dm_clauses=None):
+        """Compute gm*_Sigma(O) (and optionally gm_Sigma(O) and the traced clauses of the
+        deductive module) for the loaded clauses and signature.
+
+        Returns a dict with statistics. Raises GeMoTimeout if a step times out."""
         # clear computation results of other signatures
         self.clear()
 
@@ -385,7 +391,7 @@ class traversalH(resolution):
         # star module
         available_edges_star = self.star_module(self.signature_r, self.signature_c)
         l_star = len(available_edges_star)
-        print("star:", l_star)
+        log("star:", l_star)
 
         rolesInStarModule = set([])
         for e_id in available_edges_star:
@@ -394,27 +400,27 @@ class traversalH(resolution):
 
         flag_Sr = self.compute_Sr(available_edges_star, rolesInStarModule)
         if flag_Sr == False:
-            print("time out in computing $\mathcal{D}_\Sigma(\mathcal{O})$")
-            return
+            raise GeMoTimeout("time out in computing D_Sigma(O) (role isolation)")
 
         # for each signature, we compute general module over a new sub_H by copying related clauses
         self.renew_subH(available_edges_star)
 
         # doing r_Res step
         edges_after_r_res = self.step_r_Res(self.result_conjunctD)
+        if edges_after_r_res is False:
+            raise GeMoTimeout("time out in computing the role elimination step")
         l_after_r_res = len(edges_after_r_res)
-        if edges_after_r_res == False:
-            print("time out in computing role elimination step")
-            return
 
         # doing A-Res step
         flag_success = self.step_A_Res()
-        print('len edges after r_Res', l_after_r_res)
+        log('len edges after r_Res', l_after_r_res)
         if not flag_success:
-            print("time out in computing concept elimination step")
-            return
+            raise GeMoTimeout("time out in computing the concept elimination step")
 
         size_gm, len_gm, max_gm = self.sub_H.getLength()
+        if path_gm:
+            # gm_Sigma(O) of Theorem 4: definers replaced by C_D, no optimisation
+            self.sub_H.hypergraph2ont(path_gm, 'gmStar')
 
         # optimization step
         self.D_ELim()
@@ -423,48 +429,54 @@ class traversalH(resolution):
         len_DefinersLeft = len({n for n in self.sub_H.get_node_set() if isinstance(n, str) and n[0] == 'D'})
 
         # save gm^* module
-        path_gm = os.path.join("gmStar.owl")
-        self.sub_H.hypergraph2ont(path_gm, 'gmStar')
+        if path_gm_star:
+            self.sub_H.hypergraph2ont(path_gm_star, 'gmStar')
 
         # compute deductive module
         Pe_deductM = self.mapback2sub_ont()
         size_deductM, len_deductM, max_deductM = self.getDeductLength(Pe_deductM)
-        print('length fo gm', len_gm)
-        print('len edges gm^*', len_gm_new)
-        print('number of definers left in gm^*:', len_DefinersLeft)
-        print("length of Deductive module:", len_deductM)
+        log('length fo gm', len_gm)
+        log('len edges gm^*', len_gm_new)
+        log('number of definers left in gm^*:', len_DefinersLeft)
+        log("length of Deductive module:", len_deductM)
 
-        print(f"finished in {time.time() - start_time}s!")
-        return
+        log(f"finished in {time.time() - start_time}s!")
+        return {
+            "star_module_clauses": l_star,
+            "gm": {"clauses": size_gm, "length": len_gm, "max_axiom_length": max_gm},
+            "gm_star": {"clauses": size_gm_new, "length": len_gm_new, "max_axiom_length": max_gm_new,
+                        "definers_left": len_DefinersLeft},
+            "deductive_module_clauses": sorted(Pe_deductM),
+        }
 
     def load_signature(self, path_sig):
-        assert os.path.exists(path_sig)
+        """Read a signature file.
 
-        with open(path_sig, 'r') as f:
-            data = f.readlines()
-            self.signature_c = frozenset({int(self.concepts2id[c]) for c in data[0][:-1].split(' ')})
-            self.signature_r = frozenset(data[1][:-1].split(' '))
+        Format of the original prototype: first line = concept names, second line = role
+        names, separated by whitespace. Names may be written with or without <...>.
+        Names on further lines are classified with the ontology's signature. Names that
+        do not occur in the (normalised) ontology cannot influence the result and are
+        ignored; they are returned for reporting."""
+        with open(path_sig, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
 
-        return
+        concepts, roles, unknown = set(), set(), []
+        for i, line in enumerate(lines):
+            for name in line.split():
+                if name.startswith('<') and name.endswith('>'):
+                    name = name[1:-1]
+                is_c, is_r = name in self.concepts2id, name in self.roles2id
+                if is_c and (i != 1 or not is_r):
+                    concepts.add(self.concepts2id[name])
+                elif is_r:
+                    roles.add(self.roles2id[name])
+                elif name not in (OWL_THING, OWL_NOTHING, "owl:Thing", "owl:Nothing"):
+                    unknown.append(name)
+
+        self.signature_c = frozenset(concepts)
+        self.signature_r = frozenset(roles)
+        return unknown
 
 
-if __name__ == "__main__":
-    ont_path = argv[1]
-    sig_path = argv[2]
-
-    # create the clauseForm of input ontology
-    clauses_path = f"workspace/clausesForm"
-    if not os.path.exists(clauses_path):
-        os.mkdir(clauses_path)
-
-    (_, fileName) = os.path.split(ont_path)
-    out_path = os.path.join(clauses_path, ont_path)
-    if not os.path.exists(out_path):
-        command = f"java -jar src/Ont2clauses.jar {ont_path} {out_path}"
-        os.system(command)
-
-    h = traversalH(out_path)
-    h.hypergraph2ont()
-    h.load_signature(sig_path)
-    h.main()
-
+class GeMoTimeout(Exception):
+    pass

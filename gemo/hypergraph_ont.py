@@ -3,8 +3,88 @@ import copy
 from halp.directed_hypergraph import DirectedHypergraph
 from queue import Queue
 from itertools import product
-from .tools import unfold, trans_back
+from .tools import unfold, trans_back, log
 import os
+import re
+import subprocess
+import tempfile
+
+# literals written by Ont2clauses.jar: "Er._D2" / "Ar._D2" (role restriction on a definer),
+# "_D3" (definer), anything else is a concept name (IRI)
+_ROLE_LITERAL = re.compile(r'^([EA])(.+)\.(_D[0-9]+)$')
+_DEFINER = re.compile(r'^_D[0-9]+$')
+_INTERNAL_DEFINER = re.compile(r'^D[0-9]+$')
+OWL_THING = "http://www.w3.org/2002/07/owl#Thing"
+OWL_NOTHING = "http://www.w3.org/2002/07/owl#Nothing"
+
+
+_JAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jars")
+LOCALITY_JAR = os.path.join(_JAR_DIR, "locality-module.jar")
+CLAUSES_JAR = os.path.join(_JAR_DIR, "Ont2clauses.jar")
+JAVA = os.environ.get("GEMO_JAVA", "java")
+
+
+def run_java(args, timeout=None):
+    # run one of the bundled jars; raise an error if it fails (the prototype used
+    # os.system and ignored failures)
+    command = [JAVA] + (["-jar"] if args[0].endswith(".jar") else []) + list(args)
+    proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    if proc.returncode != 0:
+        tail = proc.stdout.decode("utf-8", "replace")[-2000:]
+        raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(command)}\n{tail}")
+    return proc
+
+
+def _edge_order(e_id):
+    # halp names hyperedges "e1", "e2", ...: write them in creation order
+    return (len(e_id), e_id)
+
+
+def _tokenize(text):
+    tokens, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif c in "()":
+            tokens.append(c)
+            i += 1
+        elif c == "<":
+            j = text.index(">", i)
+            tokens.append(text[i:j + 1])
+            i = j + 1
+        else:
+            j = i
+            while j < len(text) and not text[j].isspace() and text[j] not in "()<":
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+    return tokens
+
+
+def canonical_axiom(text):
+    # order-insensitive representation of an axiom in functional syntax: the operands of
+    # ObjectUnionOf / ObjectIntersectionOf are sorted, so that the axiom written by the
+    # locality-module jar can be matched with the one we wrote, whatever the operand order
+    tokens = _tokenize(text)
+    pos = 0
+
+    def parse():
+        nonlocal pos
+        tok = tokens[pos]
+        pos += 1
+        if pos < len(tokens) and tokens[pos] == "(":
+            pos += 1
+            args = []
+            while tokens[pos] != ")":
+                args.append(parse())
+            pos += 1
+            if tok in ("ObjectUnionOf", "ObjectIntersectionOf", "EquivalentClasses", "DisjointClasses"):
+                args = sorted(args, key=repr)
+            return (tok, tuple(args))
+        return tok
+
+    return parse()
 
 
 class Hypergraph_ont(DirectedHypergraph):
@@ -28,6 +108,9 @@ class Hypergraph_ont(DirectedHypergraph):
         self.id2concept = {}
         self.concept_id = 1
 
+        self.roles2id = {}
+        self.id2role = {}
+
         self.sig_r = set([])
         self.sig_c = set([])
         self.current_r = set([])
@@ -36,13 +119,16 @@ class Hypergraph_ont(DirectedHypergraph):
 
         self.axiom2e_id = {}
 
+        # directory for the files exchanged with the jars (created on first use)
+        self.workspace = None
+
         # record the partial order of D
         # { D: [D1,...]}, D1 \prec D
         self.D_order = {}
 
     def get_concept_id(self, concept):
         # we assign each concept that is not a definer an id
-        if concept[:2] == "_D":
+        if _DEFINER.match(concept):
             return concept[1:]
         elif concept not in self.concepts2id:
             self.concepts2id[concept] = self.concept_id
@@ -50,38 +136,64 @@ class Hypergraph_ont(DirectedHypergraph):
 
         return self.concepts2id[concept]
 
+    def get_role_id(self, role):
+        # roles are represented internally by ids "r1", "r2", ... so that role names
+        # can never collide with the markers 'E', 'A' and definers 'D<n>' used in the
+        # frozenset literals {Q, r, D}
+        if role not in self.roles2id:
+            r_id = f"r{len(self.roles2id) + 1}"
+            self.roles2id[role] = r_id
+            self.id2role[r_id] = role
+        return self.roles2id[role]
+
+    def role_name(self, r):
+        return self.id2role.get(r, r)
+
+    def concept_name(self, c):
+        return self.id2concept.get(c, c)
+
     def load_one_line(self, line):
-        # Transform a clause to a hyperedge
+        # Transform a clause, e.g. "[+Er._D2, +Er._D4, -A1]", to a hyperedge (tail, head).
+        # Returns None for empty lines.
+        body = line.strip()
+        if not body:
+            return None
+        if body[0] != '[' or body[-1] != ']':
+            raise ValueError(f"unexpected clause line: {line!r}")
+        body = body[1:-1].strip()
         tail, head = set([]), set([])
-        line_list = line[1:-2].split(", ")
-        for element in line_list:
+        tautology = False
+        for element in (body.split(", ") if body else []):
             element = element.strip()
             if element[0] == "-":
                 flag_neg = True
             else:
-                assert element[0] == "+"
+                assert element[0] == "+", element
                 flag_neg = False
+            literal = element[1:]
 
-            if element[1] in {'E', 'A'}:
-                assert not flag_neg
-                D_ind = element.rindex('D')
-                D = element[D_ind:]
-                r = element[2:D_ind - 2]
-
+            match_role = _ROLE_LITERAL.match(literal)
+            if match_role and not _DEFINER.match(literal):
+                if flag_neg:
+                    raise ValueError(f"negative role restriction in clause {line!r}")
+                Q, r_name, D = match_role.group(1), match_role.group(2), match_role.group(3)[1:]
+                r = self.get_role_id(r_name)
                 self.roles.add(r)
-                QrD = frozenset([element[1], r, D])
-                head.add(QrD)
-                if D in self.D2QrD:
-                    self.D2QrD[D].add(QrD)
-                else:
-                    self.D2QrD[D] = {QrD}
+                head.add(frozenset([Q, r, D]))
+            elif literal == OWL_THING:
+                # +owl:Thing makes the clause a tautology, -owl:Thing is false
+                tautology = tautology or not flag_neg
+            elif literal == OWL_NOTHING:
+                tautology = tautology or flag_neg
             else:
-                concept = element[1:]
-                c_id = self.get_concept_id(concept)
+                c_id = self.get_concept_id(literal)
                 if flag_neg:
                     tail.add(c_id)
                 else:
                     head.add(c_id)
+
+        if tautology:
+            return set([0]), set([0])
 
         # in the case head is empty, let head = {-1}, where -1 represent \perp.
         if not head:
@@ -110,11 +222,20 @@ class Hypergraph_ont(DirectedHypergraph):
         with open(file, 'r') as f:
             data = f.readlines()
             for line in data:
-                tail, head = self.load_one_line(line)
+                parsed = self.load_one_line(line)
+                if parsed is None:
+                    continue
+                tail, head = parsed
                 if not tail & head:
                     # ignore tautology
                     self.add_hyperedge(tail, head)
                     self.update_D_order(tail, head)
+                    # record the literals Qr.D only for clauses that are kept, otherwise
+                    # D2QrD refers to nodes that do not exist in the hypergraph
+                    for n in head:
+                        if isinstance(n, frozenset):
+                            D = self.get_concept(n)
+                            self.D2QrD.setdefault(D, set()).add(n)
 
         # compute the transitive closure
         self.D_order = unfold(self.D_order)
@@ -233,10 +354,10 @@ class Hypergraph_ont(DirectedHypergraph):
                 if hyperedge_id not in Pe:
                     head_nodes = self.get_hyperedge_head(hyperedge_id)
                     tail_nodes = set(self.get_hyperedge_tail(hyperedge_id))
-                    # print(head_nodes, tail_nodes)
+                    # log(head_nodes, tail_nodes)
 
                     if tail_nodes.issubset(visited_nodes_no_D):
-                        # print('add')
+                        # log('add')
                         for n_h in head_nodes:
                             if isinstance(n_h, frozenset):
                                 if sig_r != None and self.get_role(n_h) not in sig_r and 'A' in n_h:
@@ -280,87 +401,75 @@ class Hypergraph_ont(DirectedHypergraph):
         # else:
         #     result = frozenset(L_left.split('-'))
         #
-        # print(axiom, result)
+        # log(axiom, result)
         # return result
+
+    def render_concept(self, n, type):
+        # render one node of a hyperedge as a concept (lisp-like syntax, converted to OWL
+        # functional syntax by trans_back); type is 'idForm', 'originalForm' or 'gmStar'
+        if n == 0:
+            return 'owl:Thing'
+        if n == -1:
+            return 'owl:Nothing'
+        if isinstance(n, int):
+            return f'<{n}>' if type == 'idForm' else f'<{self.id2concept[n]}>'
+        if isinstance(n, frozenset):
+            D, r = self.get_role_and_definer(n)
+            quantifier = 'some' if 'E' in n else 'all'
+            role = r if type == 'idForm' else self.role_name(r)
+            filler = self.D2CD[D][0] if type == 'gmStar' else f'<{D}>'
+            return f"({quantifier} <{role}> {filler})"
+        assert isinstance(n, str)
+        if type == 'gmStar' and n in self.D2CD and _INTERNAL_DEFINER.match(n):
+            return self.D2CD[n][0]
+        if n[0] in "(<" or n.startswith('owl:'):
+            # concept built by D-Prop / conD-Elim, already rendered
+            return n
+        return f"<{n}>"
 
     def edges2axiom(self, e_id, type):
         # compute C in LHS
-        tail = self.get_hyperedge_tail(e_id)
-        if 0 in tail:
-            left_C = 'owl:Thing'
+        tail = set(self.get_hyperedge_tail(e_id))
+        if len(tail) > 1:
+            tail.discard(0)
+        tail_list = sorted(self.render_concept(n, type) for n in tail)
+        assert tail_list
+        if len(tail_list) == 1:
+            left_C = tail_list[0]
         else:
-            if type == 'idForm':
-                tail_list = [str(n) for n in tail]
-            else:
-                tail_list = [self.id2concept[n] for n in tail if isinstance(n, int)]
-                if type == 'gmStar':
-                    tail_list += [self.D2CD[n][0] for n in tail if isinstance(n, str) and n[0] == 'D']
-                    tail_list += [n for n in tail if isinstance(n, str) and n[0] != 'D']
-                else:
-                    tail_list += [str(n) for n in tail if not isinstance(n, int)]
+            left_C = f"(and {' '.join(tail_list)})"
 
-            tail_sorted = sorted(tail_list, reverse=False)
-            assert tail_sorted
-            if len(tail_sorted) == 1:
-                if tail_sorted[0][0] == "(" or tail_sorted[0][0] == "<":
-                    left_C = f"{tail_sorted[0]}"
-                else:
-                    left_C = f"<{tail_sorted[0]}>"
-
-            else:
-                assert len(tail_sorted) > 1
-                left_C = f"(and <{'> <'.join(tail_sorted)}>)"
-
-        # compute C in RHS
+        # compute C in RHS (\bot is neutral for disjunctions)
+        head = set(self.get_hyperedge_head(e_id))
+        if len(head) > 1:
+            head.discard(-1)
         right_C_list_0, right_C_list_1, right_C_list_2 = [], [], []
-        head = self.get_hyperedge_head(e_id)
-        if -1 in head:
-            right_C = 'owl:Nothing'
-        else:
-            for n in head:
-                if isinstance(n, frozenset):
-                    D, r = self.get_role_and_definer(n)
-                    # D = D.replace('D', '0')
-                    if 'E' in n:
-                        if type == 'gmStar':
-                            right_C_list_0.append(f"(some <{r}> <{self.D2CD[D][0]}>)")
-                        else:
-                            right_C_list_0.append(f"(some <{r}> <{D}>)")
-                    else:
-                        if type == 'gmStar':
-                            right_C_list_1.append(f"(all <{r}> <{self.D2CD[D][0]}>)")
-                        else:
-                            right_C_list_1.append(f"(all <{r}> <{D}>)")
-                elif isinstance(n, int):
-                    if type == 'idForm':
-                        right_C_list_2.append(f'<{str(n)}>')
-                    else:
-                        right_C_list_2.append(f'<{self.id2concept[n]}>')
-                else:
-                    assert isinstance(n, str)
-                    if n[0] == "(" or n[0] == "<":
-                        right_C_list_2.append(n)
-                    else:
-                        right_C_list_2.append(f"<{n}>")
-
-            right_C_list_0.sort(reverse=False, key=lambda x: x.replace("<", "").replace(">", ""))
-            right_C_list_1.sort(reverse=False, key=lambda x: x.replace("<", "").replace(">", ""))
-            right_C_list_2.sort(reverse=False, key=lambda x: x.replace("<", "").replace(">", ""))
-            right_C_list = right_C_list_2 + right_C_list_0 + right_C_list_1
-
-            if len(right_C_list) == 0:
-                right_C = "owl:Thing"
-            elif len(right_C_list) == 1:
-                right_C = f"{right_C_list[0]}"
+        for n in head:
+            rendered = self.render_concept(n, type)
+            if isinstance(n, frozenset):
+                (right_C_list_0 if 'E' in n else right_C_list_1).append(rendered)
             else:
-                right_C = f"(or {' '.join(right_C_list)})"
+                right_C_list_2.append(rendered)
+        right_C_list_0.sort(key=lambda x: x.replace("<", "").replace(">", ""))
+        right_C_list_1.sort(key=lambda x: x.replace("<", "").replace(">", ""))
+        right_C_list_2.sort(key=lambda x: x.replace("<", "").replace(">", ""))
+        right_C_list = right_C_list_2 + right_C_list_0 + right_C_list_1
+
+        if len(right_C_list) == 0:
+            right_C = "owl:Nothing"
+        elif len(right_C_list) == 1:
+            right_C = right_C_list[0]
+        else:
+            right_C = f"(or {' '.join(right_C_list)})"
 
         return trans_back(f"(implies {left_C} {right_C})")
 
     def hypergraph2ont(self, path_ont=None, type='idForm'):
         if not path_ont:
-            path_ont = "locality_module/current_ont.owl"
+            path_ont = self.workspace_path("current_ont.owl")
 
+        if type == 'idForm':
+            self.axiom2e_id = {}
         with open(path_ont, 'w') as f:
             f.write("Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n"
                     "Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)\n"
@@ -368,39 +477,57 @@ class Hypergraph_ont(DirectedHypergraph):
                     "Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\n"
                     "Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\n"
                     "\nOntology(\n")
-            for e_id in self.get_hyperedge_id_set():
+            for e_id in sorted(self.get_hyperedge_id_set(), key=_edge_order):
                 axiom_e = self.edges2axiom(e_id, type)
-                self.axiom2e_id[self.axioms2tuple(axiom_e)] = e_id
+                if type == 'idForm':
+                    self.axiom2e_id[canonical_axiom(axiom_e)] = e_id
                 f.write(axiom_e + '\n')
-            f.write(')')
+            f.write(')\n')
         return
 
-    def star_module(self, sig_r, sig_c):
-        path_ont = "locality_module/current_ont.owl"
-        path_module = "locality_module/module"
-        path_sig = 'locality_module/sig'
+    def workspace_path(self, name):
+        # every run works in its own directory (the prototype used fixed relative paths
+        # such as locality_module/current_ont.owl, shared by all runs)
+        if self.workspace is None:
+            self.workspace = tempfile.mkdtemp(prefix="gemo-")
+        os.makedirs(self.workspace, exist_ok=True)
+        return os.path.join(self.workspace, name)
 
-        if not os.path.exists(path_ont):
+    def star_module(self, sig_r, sig_c):
+        # locality-based star module of the hypergraph (written in 'idForm') for the
+        # signature sig_c (concept ids / definers) and sig_r (role ids)
+        path_ont = self.workspace_path("current_ont.owl")
+        path_module = self.workspace_path("module")
+        path_sig = self.workspace_path("sig")
+
+        if not self.axiom2e_id or not os.path.exists(path_ont):
             self.hypergraph2ont(path_ont)
 
         # write signature
         with open(path_sig, 'w') as f1:
             f1.write("concepts[\n")
-            for c in sig_c:
-                f1.write(str(c) + '\n')
+            for c in sorted(str(c) for c in sig_c):
+                f1.write(c + '\n')
             f1.write(']\nroles[\n')
-            for r in sig_r:
+            for r in sorted(sig_r):
                 f1.write("" + r + '\n')
             f1.write(']')
 
-        command = f"java -jar locality_module/locality-module.jar --ontology {path_ont} --sig {path_sig} --output {path_module}"
-        os.system(command)
+        if os.path.exists(path_module):
+            os.remove(path_module)
+        run_java([LOCALITY_JAR, "--ontology", path_ont, "--sig", path_sig, "--output", path_module])
 
         # load_locality_module
         Pe_star = set([])
         with open(path_module, 'r') as f:
             for line in f.readlines():
-                Pe_star.add(self.axiom2e_id[self.axioms2tuple(line[:-1])])
+                line = line.strip()
+                if not line:
+                    continue
+                key = canonical_axiom(line)
+                if key not in self.axiom2e_id:
+                    raise RuntimeError(f"locality module returned an unknown axiom: {line}")
+                Pe_star.add(self.axiom2e_id[key])
         return Pe_star
 
     def unfold_D(self, D):
@@ -422,7 +549,7 @@ class Hypergraph_ont(DirectedHypergraph):
             for n in tail:
                 if n != D and n != 0:
                     assert isinstance(n, int)
-                    list_disjunctions.append(f"(not {self.id2concept[n]})")
+                    list_disjunctions.append(f"(not <{self.id2concept[n]}>)")
                     len_CD += 1
 
             # include all node in tail
@@ -430,7 +557,7 @@ class Hypergraph_ont(DirectedHypergraph):
                 if isinstance(n, int):
                     # n is an atomic concept
                     if n != -1:
-                        list_disjunctions.append(f"{self.id2concept[n]}")
+                        list_disjunctions.append(f"<{self.id2concept[n]}>")
                         len_CD += 1
                 else:
                     # n is Qr.D_next
@@ -439,14 +566,16 @@ class Hypergraph_ont(DirectedHypergraph):
                     CD_next, len_CD_next = self.unfold_D(D_next)
                     len_CD += len_CD_next + 1
                     if 'E' in n:
-                        list_disjunctions.append(f"(some {r} {CD_next})")
+                        list_disjunctions.append(f"(some <{self.role_name(r)}> {CD_next})")
                     else:
                         assert 'A' in n
-                        list_disjunctions.append(f"(all {r} {CD_next})")
+                        list_disjunctions.append(f"(all <{self.role_name(r)}> {CD_next})")
 
             # record the disjunction corresponding to edge e
             if len(list_disjunctions) == 0:
-                continue
+                # the clause is \neg D (i.e. D \sqsubseteq \bot): C_D is unsatisfiable
+                disjunction_e = "owl:Nothing"
+                len_CD += 1
             elif len(list_disjunctions) == 1:
                 disjunction_e = list_disjunctions[0]
             else:
@@ -454,6 +583,9 @@ class Hypergraph_ont(DirectedHypergraph):
 
             list_conjunctions.append(disjunction_e)
 
+        if "owl:Nothing" in list_conjunctions:
+            list_conjunctions = ["owl:Nothing"]
+        list_conjunctions.sort()
         if len(list_conjunctions) == 0:
             CD = "owl:Thing"
             len_CD = 1
@@ -464,7 +596,7 @@ class Hypergraph_ont(DirectedHypergraph):
 
         self.D2CD[D] = (CD, len_CD)
         assert len_CD >= 1
-        print("D and C_D:", D, CD, len_CD)
+        log("D and C_D:", D, CD, len_CD)
         return CD, len_CD
 
     def getedgelength(self, e_id):
@@ -520,12 +652,12 @@ class Hypergraph_ont(DirectedHypergraph):
         for e_id in edges:
             definerInTail = {n for n in self.get_hyperedge_tail(e_id) if isinstance(n, str) and n[0] == 'D'}
             if definerInTail:
-                print(self.get_hyperedge_attributes(e_id))
+                log(self.get_hyperedge_attributes(e_id))
                 assert len(definerInTail)==1
                 continue
             len_dm += 1
             len_e_id = self.getedgelength(e_id)
-            # print("length:", len_e_id, self.get_hyperedge_attributes(e_id))
+            # log("length:", len_e_id, self.get_hyperedge_attributes(e_id))
             if len_e_id > max_length:
                 max_length = len_e_id
             sumLenEdge += len_e_id
@@ -541,7 +673,7 @@ class Hypergraph_ont(DirectedHypergraph):
         max_length = 0
         for e_id in edges:
             len_e_id = self.getedgelength(e_id)
-            # print("length:", len_e_id, self.get_hyperedge_attributes(e_id))
+            # log("length:", len_e_id, self.get_hyperedge_attributes(e_id))
             if len_e_id > max_length:
                 max_length = len_e_id
             sumLenEdge += len_e_id

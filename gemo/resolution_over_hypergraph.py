@@ -3,6 +3,7 @@ import os
 from .resolution import subH
 from .hypergraph_ont import Hypergraph_ont
 from func_timeout import func_set_timeout
+from .tools import log
 
 
 class resolution(Hypergraph_ont):
@@ -12,7 +13,7 @@ class resolution(Hypergraph_ont):
         # {"head": {head, C}, "tail": {n1, n2...},}
         self.load(file)
 
-        print("unfolding:______________")
+        log("unfolding:______________")
         for D in self.D2QrD:
             self.unfold_D(D)
 
@@ -37,7 +38,7 @@ class resolution(Hypergraph_ont):
 
         # find all definers that under role restriction "Q r."
         Definers_r = self.Definers_follow_r(r)
-        print("definers follow r", r, Definers_r)
+        log("definers follow r", r, Definers_r)
 
         Pe = self.star_module(avaliable_edegs, Definers_r)
         if not Pe:
@@ -66,7 +67,7 @@ class resolution(Hypergraph_ont):
         self.sub_H.resolution(initial_edges)
 
         result_subPe = self.get_result("conjunct")
-        print("resulted conjunction of definers:", result_subPe)
+        log("resulted conjunction of definers:", result_subPe)
 
         return result_subPe
 
@@ -133,7 +134,7 @@ if __name__ == "__main__":
     f.write("ontology, r, num_conjunctD\n ")
     f1 = open("test_summary_ont.csv", 'w')
     f1.write("ontology, time_cost, num_conjunctD, num_conjunctD(filtered)\n ")
-    print(len(test_files), len(os.listdir(ont_path)))
+    log(len(test_files), len(os.listdir(ont_path)))
     for file in test_files:
         flag_time_out = False
 
@@ -148,27 +149,27 @@ if __name__ == "__main__":
         start_t = time.time()
         h = resolution(out_path)
         Pe = h.traverse_backward({-1})
-        print('____________________________')
-        print(file, len(Pe))
+        log('____________________________')
+        log(file, len(Pe))
 
         h.D = frozenset(h.D2QrD.keys())
         num_conjunctD = 0
         for r in h.roles:
             result_e = h.extract_Dr(r)
-            print(r, len(result_e))
+            log(r, len(result_e))
             # for e in result_e:
-            #     print(h.get_hyperedge_attributes(e))
+            #     log(h.get_hyperedge_attributes(e))
             f.write(f"{file},{r},{len(result_e)}\n")
             num_conjunctD += len(result_e)
         h.delete_redundant_conjunct()
         f.flush()
         f1.write(f"{file}, {time.time() - start_t}, {num_conjunctD},{len(h.result_conjunctD)}\n")
-        # print("time out r, all r", len(time_out_file2r[file]), len(h.roles))
-        print(len(h.new_edge2pre_edges))
+        # log("time out r, all r", len(time_out_file2r[file]), len(h.roles))
+        log(len(h.new_edge2pre_edges))
 
     f.close()
     f1.close()
-    print('finished!')
+    log('finished!')
 
     # i = 0
     # for file in time_out_file2r:
@@ -176,5 +177,5 @@ if __name__ == "__main__":
     #         i += 1
     #         out_path = os.path.join(clauses_path, file)
     #         h = resolution(out_path)
-    #         print(f"{file}, {len(time_out_file2r[file])}, {len(h.roles)}")
-    # print(i, len(time_out_file2r))
+    #         log(f"{file}, {len(time_out_file2r[file])}, {len(h.roles)}")
+    # log(i, len(time_out_file2r))

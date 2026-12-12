@@ -71,3 +71,14 @@ def unfold(dic, type=None, out=None):
         assert flag_loop == False
         unfold_A(k)
     return result_dic
+
+
+import logging
+
+LOGGER = logging.getLogger("gemo")
+
+
+def log(*args):
+    # debug trace of the algorithm (the original prototype printed all of this to stdout)
+    if LOGGER.isEnabledFor(logging.DEBUG):
+        LOGGER.debug(" ".join(str(a) for a in args))

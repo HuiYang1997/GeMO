@@ -5,6 +5,7 @@ from .hypergraph_ont import Hypergraph_ont
 from itertools import product
 from func_timeout import func_set_timeout
 from .horn_encoding import horn_encoding
+from .tools import log
 
 
 def replace(l1, l2, A):
@@ -95,23 +96,23 @@ class subH(Hypergraph_ont):
         nodes_to_renew.update(new_head)
 
         if new_head & new_tail:
-            print(self.get_hyperedge_attributes(e_b), self.get_hyperedge_attributes(e_f))
-            print("trivial loop generated", new_tail, new_head)
+            log(self.get_hyperedge_attributes(e_b), self.get_hyperedge_attributes(e_f))
+            log("trivial loop generated", new_tail, new_head)
         else:
             if not self.has_hyperedge(new_tail, new_head):
-                print(self.get_hyperedge_attributes(e_f), self.get_hyperedge_attributes(e_b))
+                log(self.get_hyperedge_attributes(e_f), self.get_hyperedge_attributes(e_b))
                 self.add_hyperedge(new_tail, new_head)
                 assert new_tail
                 new_id = self.get_hyperedge_id(new_tail, new_head)
                 new_edges.add(new_id)
-                print("new edge", new_id, new_tail, new_head)
+                log("new edge", new_id, new_tail, new_head)
 
                 # record and Horn-encode resolution process
                 pre_edges = [f"{self.type}:{e_b}", f"{self.type}:{e_f}"]
                 con = f"{self.type}:{new_id}"
                 self.horn_coding.add_inferences(pre_edges, con)
             else:
-                print('already generated')
+                log('already generated')
 
         return nodes_to_renew, new_edges
 
@@ -124,8 +125,8 @@ class subH(Hypergraph_ont):
 
         for e_f, e_b in product(e_forward, e_backward):
             if e_f == e_b:
-                print("trivial loop:")
-                print(A, self.get_hyperedge_attributes(e_f), self.get_hyperedge_attributes(e_b))
+                log("trivial loop:")
+                log(A, self.get_hyperedge_attributes(e_f), self.get_hyperedge_attributes(e_b))
                 continue
 
             # resolution ==> build new edge from e_b, e_f
@@ -139,10 +140,10 @@ class subH(Hypergraph_ont):
         list_signature = list(self.get_node_set())
         list_signature.sort(key=lambda x:  len(self.get_forward_star(x)) if self.has_node(x) else 0)
         for n in list_signature:
-            #print('forgetting:', n)
+            #log('forgetting:', n)
             if self.has_node(n):
                 edgesBContain_n = set(self.get_forward_star(n))
-                #print(edgesBContain_n)
+                #log(edgesBContain_n)
                 if len(edgesBContain_n) > 1:
                     self.filter_redundancy_new(edgesBContain_n)
         return
@@ -159,11 +160,11 @@ class subH(Hypergraph_ont):
         nodes_list.sort(key=lambda x: len(self.get_backward_star(x)) * len(self.get_forward_star(x)))
 
         self.nodes2forget = tuple(nodes_list)
-        print("nodes to forget", self.nodes2forget)
+        log("nodes to forget", self.nodes2forget)
         avaliable_egdes = orginalEdges
         for n in self.nodes2forget:
             assert n not in signature_c
-            #print('forget :', n)
+            #log('forget :', n)
             self.forget_one(n, orginalEdges, avaliable_egdes)
             self.remove_node(n)
 
@@ -184,10 +185,10 @@ class subH(Hypergraph_ont):
         # while True:
         #     flag_new = False
         #     for n in list_signature:
-        #         print('forgetting:', n)
+        #         log('forgetting:', n)
         #         if self.has_node(n):
         #             edgesBContain_n = set(self.get_forward_star(n))
-        #             print(edgesBContain_n)
+        #             log(edgesBContain_n)
         #             if len(edgesBContain_n) > 1:
         #                 self.filter_redundancy_new(edgesBContain_n)
         #                 # edge2delete.update(self.filter_redundancy_new(edgesContain_n))
@@ -339,7 +340,7 @@ class subH(Hypergraph_ont):
             del self.nodes2degree[A]
 
         # forget rest nodes
-        print('node_to_forget:', len(self.nodes2degree.keys()))
+        log('node_to_forget:', len(self.nodes2degree.keys()))
         while self.nodes2degree:
             assert -1 not in self.nodes2degree
             A = self.get_minimal_nodes()
@@ -392,7 +393,7 @@ class subH(Hypergraph_ont):
                 if j not in delete_ind:
                     e_j = set_e[j]
                     if self.smaller(e_j, e_i):
-                        #print(self.get_hyperedge_attributes(e_j), self.get_hyperedge_attributes(e_i))
+                        #log(self.get_hyperedge_attributes(e_j), self.get_hyperedge_attributes(e_i))
                         delete_ind.add(i)
 
         for ind in delete_ind:
@@ -443,7 +444,7 @@ class subH(Hypergraph_ont):
                 for edges_list in product(*candidate_edges_r):
                     if len(edges_list) != len(set(edges_list)):
                         # we do not allow repeat edges in edge_list
-                        print('repeat edges appear :', edges_list)
+                        log('repeat edges appear :', edges_list)
                         continue
 
                     for eExistDef in eHasExistDef - set(edges_list):
@@ -499,7 +500,7 @@ class subH(Hypergraph_ont):
                         for edges_list in product(*candidate_edges):
                             if len(edges_list) != len(set(edges_list)):
                                 # we do not allow repeat edges in edge_list
-                                print('repeat edges appear :', edges_list)
+                                log('repeat edges appear :', edges_list)
                                 continue
                             new_tail, new_head = set([]), set([])
                             pre_edges = []
@@ -535,7 +536,7 @@ class subH(Hypergraph_ont):
         for edges_list in product(*candidate_edges):
             if len(edges_list) != len(set(edges_list)):
                 # we do not allow repeat edges in edge_list
-                print('repeat edges appear :', edges_list)
+                log('repeat edges appear :', edges_list)
                 continue
             new_tail, new_head = set([]), set([])
             pre_edges = []
@@ -747,10 +748,10 @@ class subH(Hypergraph_ont):
                         for edges_list in product(*candidate_edges):
                             if len(edges_list) != len(set(edges_list)):
                                 # we do not allow repeat edges in edge_list
-                                print('repeat edges appear :', edges_list)
+                                log('repeat edges appear :', edges_list)
                                 continue
 
-                            new_tail, new_head = {f'({Q} <{r}> {conjunct_tail})'}, set([])
+                            new_tail, new_head = {f'({Q} <{self.role_name(r)}> {conjunct_tail})'}, set([])
                             pre_edges = []
                             for k in range(len(edges_list)):
                                 # record resolution process (the premise set)
@@ -866,24 +867,24 @@ class subH(Hypergraph_ont):
         list_edges = []
         for e_id in edgesWithNegD:
             tail_e =self.get_hyperedge_tail(e_id)
-            print(self.get_hyperedge_attributes(e_id))
+            log(self.get_hyperedge_attributes(e_id))
             assert tail_e == {0} or 0 not in tail_e
             head_e = self.get_hyperedge_head(e_id)
             definersInHead = {self.get_role_and_definer(n)[0] for n in head_e if isinstance(n, frozenset)}
-            # print(self.get_hyperedge_attributes(e_id))
-            # print("definersInhead:", definersInHead)
+            # log(self.get_hyperedge_attributes(e_id))
+            # log("definersInhead:", definersInHead)
             if definersInHead:
                 # we do not propogate on edges with literal QrD
                 # it is saved for next iteration
                 return False, definersInHead
 
             e_setD, e_disjunct_rest = self.split_nodes(e_id)
-            # print("conjunct and tail of D", D, head_e, e_setD)
+            # log("conjunct and tail of D", D, head_e, e_setD)
             if len(e_setD) == 1:
                 set_counjunct.append(e_disjunct_rest)
                 list_edges.append(f"{self.type}:{e_id}")
             else:
-                print(self.get_hyperedge_attributes(e_id))
+                log(self.get_hyperedge_attributes(e_id))
                 return None, None
 
         set_counjunct.sort()
@@ -917,7 +918,7 @@ class subH(Hypergraph_ont):
             if self.has_node(ErD):
                 edgesQrD.update(self.get_backward_star(ErD))
 
-            print('edges:', edgesQrD)
+            log('edges:', edgesQrD)
 
             # replace all positive D to conjunct_tail)
             for e_id in edgesQrD:
@@ -929,13 +930,13 @@ class subH(Hypergraph_ont):
                     if isinstance(n, frozenset) and D in n:
                         r = self.get_role(n)
                         if 'E' in n:
-                            new_n = f"(some <{r}> {conjunct_tail})"
+                            new_n = f"(some <{self.role_name(r)}> {conjunct_tail})"
                         else:
                             assert 'A' in n
                             if conjunct_tail == 'owl:Thing':
                                 new_n = 'owl:Thing'
                             else:
-                                new_n = f"(all <{r}> {conjunct_tail})"
+                                new_n = f"(all <{self.role_name(r)}> {conjunct_tail})"
                         new_head.append(new_n)
                     else:
                         new_head.append(n)
@@ -952,7 +953,7 @@ class subH(Hypergraph_ont):
                 # ignore trivial edges
                 pre_edges = edgesGenerateConjunctTail + [f"{self.type}:{e_id}"]
                 new_edge_id = self.add_hyperedges_with_horn_encoding(tail, new_head, pre_edges)
-                print('add new edge:', new_edge_id, tail, new_head)
+                log('add new edge:', new_edge_id, tail, new_head)
                 # if new_edge_id:
                 #     if len({1 for n in new_head if isinstance(n, frozenset)}) == 0:
                 #         list_DinTail = [n for n in tail if isinstance(n, str)]
@@ -980,7 +981,7 @@ class subH(Hypergraph_ont):
 
             for D in definerCandidates:
                 D_conjunct_tail, list_edges = self.get_conjunct_tail_for_one_D(D)
-                print("definer propogation:", D, D_conjunct_tail, list_edges)
+                log("definer propogation:", D, D_conjunct_tail, list_edges)
                 if D_conjunct_tail:
                     self.D_prop_one_D(D, D_conjunct_tail, list_edges)
                     processed_candidate.add(D)
@@ -989,11 +990,11 @@ class subH(Hypergraph_ont):
                 else:
                     invalid_candidate.add(D)
 
-            print("processed_candidate", processed_candidate)
+            log("processed_candidate", processed_candidate)
             definerUpdate.update([D for D in definers2OtherDefinersInHead if
                                   definers2OtherDefinersInHead[D]&processed_candidate
                                   and D not in processed_candidate and D not in invalid_candidate])
             definerCandidates = definerUpdate
-            print("definerCandidate", definerCandidates)
+            log("definerCandidate", definerCandidates)
 
         return

@@ -1,4 +1,5 @@
 import os, pickle
+from .tools import log
 
 
 class horn_encoding(object):
@@ -40,7 +41,7 @@ class horn_encoding(object):
         self.history_result_all = {}
 
     def add_inferences(self, pre, con):
-        print(pre, con)
+        log(pre, con)
         pre_frozen = frozenset(pre)
         for item in pre:
             assert item in self.clauses or item in self.answer_literals
