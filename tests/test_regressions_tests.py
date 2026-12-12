@@ -171,3 +171,19 @@ def test_run_suite_runs_this_checkout_from_any_directory(tmp_path, monkeypatch):
     p = subprocess.run([sys.executable, "-m", "gemo", "--help"], stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, **run_suite.gemo_process())
     assert p.returncode == 0
+
+
+def test_oracle_reads_signature_lines_strictly(oracle_classes, tmp_path):
+    # as GeMo's load_signature: line 1 = concept names only, line 2 = role names only
+    ont = write(tmp_path / "o.owl", "Ontology(\nDeclaration(Class(<urn:A>)) Declaration(Class(<urn:B>))\n"
+                "Declaration(ObjectProperty(<urn:r>))\nSubClassOf(<urn:A> ObjectSomeValuesFrom(<urn:r> <urn:B>))\n)\n")
+    empty = write(tmp_path / "empty.owl", "Ontology(\n)\n")
+    # urn:r on line 1 is not a concept name: Sigma = {A, B}, nothing to lose
+    sig = write(tmp_path / "o.sig", "urn:A urn:B urn:r owl:Thing\n\n")
+    assert run_oracle(oracle_classes, ont, empty, sig)["sampled_missing"] == 0
+    # on line 2 it is a role name: A <= Er.top is lost
+    sig = write(tmp_path / "o2.sig", "urn:A urn:B\nurn:r urn:A\n")
+    assert run_oracle(oracle_classes, ont, empty, sig)["sampled_missing"] > 0
+    # further lines: a class if there is one, else a role
+    sig = write(tmp_path / "o3.sig", "\n\nurn:A urn:r\n")
+    assert run_oracle(oracle_classes, ont, empty, sig)["sampled_missing"] > 0

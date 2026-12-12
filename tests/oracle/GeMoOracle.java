@@ -44,9 +44,11 @@ public class GeMoOracle {
         OWLOntology res = man2.loadOntologyFromOntologyDocument(new File(resPath));
 
         // signature file, read exactly as GeMo's load_signature does: every line, UTF-8 with an
-        // optional BOM, names separated by ASCII space/tab/FF/VT, optionally written <IRI>; a
-        // name on line 2 is a role if the ontology has such a role, elsewhere a concept if the
-        // ontology has such a class
+        // optional BOM, names separated by ASCII space/tab/FF/VT, optionally written <IRI>;
+        // line 1 holds concept names only (classes of the imports closure of the ontology;
+        // owl:Thing and owl:Nothing are accepted and change nothing), line 2 role names only
+        // (its object properties), and a name on a further line is a concept if the ontology has
+        // such a class, else a role if it has such a role; any other name is ignored
         String sigText = new String(Files.readAllBytes(Paths.get(sigPath)), java.nio.charset.StandardCharsets.UTF_8);
         if (sigText.startsWith("\uFEFF")) sigText = sigText.substring(1);
         String[] lines = sigText.split("\r\n|\n|\r", -1);
@@ -58,7 +60,10 @@ public class GeMoOracle {
                 IRI iri = IRI.create(t);
                 boolean isC = ont.containsClassInSignature(iri, Imports.INCLUDED);
                 boolean isR = ont.containsObjectPropertyInSignature(iri, Imports.INCLUDED);
-                if (isC && (i != 1 || !isR)) sigConcepts.add(t);
+                if (iri.isThing() || iri.isNothing()) continue;
+                if (i == 0) { if (isC) sigConcepts.add(t); }
+                else if (i == 1) { if (isR) sigRoles.add(t); }
+                else if (isC) sigConcepts.add(t);
                 else if (isR) sigRoles.add(t);
             }
         Set<String> sigNames = new HashSet<>(sigConcepts);
