@@ -8,11 +8,14 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 
 # literals written by Ont2clauses.jar: "Er._D2" / "Ar._D2" (role restriction on a definer),
-# "_D3" (definer), anything else is a concept name (IRI)
-_ROLE_LITERAL = re.compile(r'^([EA])(.+)\.(_D[0-9]+)$')
-_DEFINER = re.compile(r'^_D[0-9]+$')
+# "_D3" (definer), anything else is a concept name (IRI). '.' matches every character and \Z is
+# the very end, exactly as in GemoTools.DEFINER_OR_ROLE_LITERAL (Java, matches() with DOTALL),
+# which renames every class name that these patterns would match before the clausifier runs.
+_ROLE_LITERAL = re.compile(r'^([EA])(.+)\.(_D[0-9]+)\Z', re.DOTALL)
+_DEFINER = re.compile(r'^_D[0-9]+\Z')
 _INTERNAL_DEFINER = re.compile(r'^D[0-9]+$')
 OWL_THING = "http://www.w3.org/2002/07/owl#Thing"
 OWL_NOTHING = "http://www.w3.org/2002/07/owl#Nothing"
@@ -36,21 +39,96 @@ def remaining(deadline):
     return None if deadline is None else deadline - time.time()
 
 
+class ChildProcesses:
+    """The Java processes started for one GeMo run, by any thread (func_timeout runs parts of
+    the pipeline in worker threads). terminate() stops and reaps them and refuses new ones, so
+    that a time-out or a signal (SIGTERM) never leaves a JVM running after the run's workspace
+    is deleted."""
+
+    def __init__(self):
+        self._procs = set()
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def start(self, command):
+        with self._lock:
+            if self._closed:
+                raise JavaTimeout("the run was stopped")
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self._procs.add(proc)
+        return proc
+
+    def discard(self, proc):
+        with self._lock:
+            self._procs.discard(proc)
+
+    def terminate(self):
+        with self._lock:
+            self._closed = True
+            procs = list(self._procs)
+        for proc in procs:
+            _stop(proc)
+
+    # the processes of the run executing in the current thread (set by api._with_deadline
+    # in the worker threads)
+    _current = threading.local()
+
+    @classmethod
+    def current(cls):
+        return getattr(cls._current, "group", None)
+
+    @classmethod
+    def set_current(cls, group):
+        previous = cls.current()
+        cls._current.group = group
+        return previous
+
+
+def _stop(proc):
+    """Terminate and reap a child process."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait()
+    except Exception:
+        pass
+
+
 def run_java(args, timeout=None):
     # run one of the bundled jars; raise an error if it fails (the prototype used
     # os.system and ignored failures)
     command = [JAVA, "-Dfile.encoding=UTF-8"] + (["-jar"] if args[0].endswith(".jar") else []) + list(args)
     if timeout is not None and timeout <= 0:
         raise JavaTimeout("time limit reached")
+    group = ChildProcesses.current()
+    if group is not None:
+        proc = group.start(command)
+    else:
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        output, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        # subprocess.run has killed and reaped the child
+        _stop(proc)
         raise JavaTimeout("time limit reached")
+    except BaseException:
+        # e.g. SystemExit raised by the SIGTERM handler, or func_timeout stopping the thread
+        _stop(proc)
+        raise
+    finally:
+        if group is not None:
+            group.discard(proc)
+        if proc.stdout:
+            proc.stdout.close()
     if proc.returncode != 0:
-        tail = proc.stdout.decode("utf-8", "replace")[-2000:]
+        tail = output.decode("utf-8", "replace")[-2000:]
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(command)}\n{tail}")
-    return proc
+    return subprocess.CompletedProcess(command, proc.returncode, output)
 
 
 def _edge_order(e_id):

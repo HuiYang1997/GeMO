@@ -59,9 +59,17 @@ The ALC part of the TBox is used (role hierarchies, number restrictions, ABox as
 are ignored by the normaliser).
 
 **Signature file**: the first line holds the concept names, the second line the role names, as
-full IRIs separated by spaces (`<...>` brackets are optional). Names are also classified with
-the ontology's signature, so one name per line works too. Names that do not occur in the
-ontology are ignored (a warning lists them).
+full IRIs separated by spaces (`<...>` brackets are optional). The two lines are typed strictly:
+a name on line 1 is used only as a concept name (class of the ontology), a name on line 2 only
+as a role name (object property of the ontology). Names on further lines are classified with
+the ontology's signature (a class if there is one with that IRI, else an object property).
+Names that are not names of the ontology of the required type are ignored (a warning lists
+them).
+
+**Outputs**: `-` as `-o`, `--deductive-module`, `--general-module` or `--summary` means
+standard output (UTF-8; at most one of them). No output may be one of the input files,
+including the documents of the ontology's imports closure (checked by file identity, so hard
+and symbolic links count as well). A summary that cannot be written makes the exit code 1.
 
 ### Python API
 

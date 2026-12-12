@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from .hypergraph_ont import CLAUSES_JAR, JavaTimeout, remaining, run_java
+from .hypergraph_ont import CLAUSES_JAR, ChildProcesses, JavaTimeout, remaining, run_java
 from .tools import LOGGER
 
 
@@ -24,6 +24,7 @@ class GeMoResult:
     deductive_module: Optional[str] = None   # dm: deductive module, a subset of O (if requested)
     stats: dict = field(default_factory=dict)
     ignored_signature_names: List[str] = field(default_factory=list)
+    input_documents: List[str] = field(default_factory=list)  # local files read (imports closure)
     message: str = ""
     time_seconds: float = 0.0
     workspace: Optional[str] = None           # directory of the intermediate files, if kept
@@ -45,37 +46,81 @@ def normalise(ontology_path, clauses_path, timeout=None):
 
 
 TOOLS_JAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jars", "gemo-tools.jar")
-_ESCAPED = re.compile(r"<urn:gemo:escaped:[0-9]+>")
 
 
-def escape_clashing_names(ontology_path, workspace, timeout=None):
-    """Ont2clauses prints class names, its definers (_D1) and its role literals (Er._D1) in one
-    text format, so classes whose IRI looks like one of these (e.g. the relative IRI _D1) would
-    be read as definers. Such classes are renamed to urn:gemo:escaped:N in a copy of the
-    ontology. Returns (path of the ontology to use, {escaped IRI: original IRI})."""
-    out = os.path.join(workspace, "escaped.owl")
-    for stale in (out, out + ".map"):
-        if os.path.exists(stale):
-            os.remove(stale)
-    run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "escape",
-              os.path.abspath(ontology_path), out], timeout=timeout)
-    mapping = {}
-    with open(out + ".map", encoding="utf-8") as f:
+def _unhex(text):
+    return bytes.fromhex(text).decode("utf-8")
+
+
+@dataclass
+class Snapshot:
+    """What GemoTools snapshot wrote: the one copy of the input (imports closure, flattened)
+    that GeMo reads after the first Java pass, and what was learned when reading the input."""
+    path: str                                  # snapshot.owl
+    map_path: str                              # snapshot.map (renamings, read by write-module)
+    aliases: dict                              # {alias IRI: ('C' | 'R', original IRI)}
+    classes: set                               # class IRIs of O (original names)
+    roles: set                                 # object property IRIs of O (original names)
+    documents: list                            # local files of the imports closure
+
+    def internal_names(self):
+        """(class names, role names) of the snapshot, i.e. the names the clauses may use."""
+        renamed = {(k, o) for k, o in self.aliases.values()}
+        c = {x for x in self.classes if ('C', x) not in renamed}
+        r = {x for x in self.roles if ('R', x) not in renamed}
+        c |= {a for a, (k, _) in self.aliases.items() if k == 'C'}
+        r |= {a for a, (k, _) in self.aliases.items() if k == 'R'}
+        return c, r
+
+
+def take_snapshot(ontology_path, signature_path, workspace, timeout=None):
+    """Read the ontology (and its imports) once: GemoTools snapshot writes a flattened copy in
+    which the classes and roles that the clause format cannot represent (names that look like
+    the clausifier's definers _D1 or role literals Er._D1, names with ', ' or line breaks, ...)
+    are renamed to fresh IRIs, the typed signature of O and the documents of its imports
+    closure."""
+    out = os.path.join(workspace, "snapshot")
+    run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "snapshot",
+              ontology_path, signature_path, out], timeout=timeout)
+    aliases, classes, roles, documents = {}, set(), set(), []
+    with open(os.path.join(out, "snapshot.map"), encoding="utf-8") as f:
         for line in f:
             if line.strip():
-                escaped, original = line.rstrip("\n").split("\t", 1)
-                mapping[escaped] = original
-    if not mapping:  # GemoTools always writes the map; empty = nothing renamed
-        return ontology_path, {}
-    LOGGER.warning("renamed %d class name(s) that clash with the clausifier's definers: %s",
-                   len(mapping), ", ".join(sorted(mapping.values())))
-    return out, mapping
+                kind, alias, original = line.rstrip("\n").split("\t")
+                aliases[alias] = (kind, _unhex(original))
+    with open(os.path.join(out, "signature.txt"), encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                kind, name = line.rstrip("\n").split("\t")
+                (classes if kind == 'C' else roles).add(_unhex(name))
+    with open(os.path.join(out, "documents.txt"), encoding="utf-8") as f:
+        documents = [_unhex(line.strip()) for line in f if line.strip()]
+    if aliases:
+        LOGGER.warning("renamed %d name(s) that the clause format cannot represent: %s",
+                       len(aliases), ", ".join(sorted(repr(o) for _, o in aliases.values())))
+    return Snapshot(os.path.join(out, "snapshot.owl"), os.path.join(out, "snapshot.map"),
+                    aliases, classes, roles, documents)
 
 
-def _unescape(text, mapping):
-    if text is None or not mapping:
+_IRI_TOKEN = re.compile(r"<([^<>]*)>")
+
+
+def _unescape(text, aliases):
+    """Undo the renamings in GeMo's own output (gm*, gm): it has no literals or annotations
+    and writes every name as <IRI>; the aliases occur nowhere in the input."""
+    if text is None or not aliases:
         return text
-    return _ESCAPED.sub(lambda m: "<" + mapping.get(m.group(0)[1:-1], m.group(0)[1:-1]) + ">", text)
+    return _IRI_TOKEN.sub(lambda m: "<" + aliases[m.group(1)][1] + ">" if m.group(1) in aliases else m.group(0), text)
+
+
+def _check_clause_names(h, snapshot):
+    """The clauses must use only names of the snapshot, each with its type (a disagreement
+    between the clause writer and reader would otherwise silently change the ontology)."""
+    classes, roles = snapshot.internal_names()
+    bad = [c for c in h.concepts2id if c not in classes] + [r for r in h.roles2id if r not in roles]
+    if bad:
+        raise RuntimeError("the clauses of the normaliser could not be read back: unexpected names "
+                           + ", ".join(repr(x) for x in bad[:5]))
 
 
 def compute_general_module(ontology_path, signature_path, *, deductive_module=True, general_module=False,
@@ -85,6 +130,10 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
     from .deductive import deductive_module_axioms
 
     start = time.time()
+    # resolve the paths once, through the file system (symbolic links, then ..), and use only
+    # the resolved paths: os.path.abspath is lexical and can name another file
+    ontology_path = os.path.realpath(ontology_path)
+    signature_path = os.path.realpath(signature_path)
     if not os.path.isfile(ontology_path):
         raise FileNotFoundError(ontology_path)
     if not os.path.isfile(signature_path):
@@ -93,35 +142,48 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
     own_workspace = workspace is None
     result = GeMoResult(status="error")
     run_dir = None
+    children = ChildProcesses()
+    previous = ChildProcesses.set_current(children)
     try:
         deadline = None if not timeout else start + timeout
+
+        def timed(fn):
+            return _with_deadline(fn, deadline, children)
+
         if own_workspace:
             run_dir = tempfile.mkdtemp(prefix="gemo-run-")
         else:
             # a private directory for this run: earlier runs, concurrent runs and the input
             # files in the supplied directory are never read or overwritten
+            workspace = os.path.realpath(workspace)
             os.makedirs(workspace, exist_ok=True)
             run_dir = tempfile.mkdtemp(prefix="run-", dir=workspace)
-        ontology, escaped = escape_clashing_names(ontology_path, run_dir, timeout=remaining(deadline))
+        snapshot = take_snapshot(ontology_path, signature_path, run_dir, timeout=remaining(deadline))
+        result.input_documents = sorted(set(snapshot.documents) | {ontology_path})
         clauses = os.path.join(run_dir, "clauses.txt")
-        normalise(ontology, clauses, timeout=remaining(deadline))
+        normalise(snapshot.path, clauses, timeout=remaining(deadline))
 
-        h = _with_deadline(lambda: traversalH(clauses), deadline)
+        h = timed(lambda: traversalH(clauses))
+        _check_clause_names(h, snapshot)
         h.workspace = os.path.join(run_dir, "hypergraph")
         h.deadline = deadline
-        aliases = {original: esc for esc, original in escaped.items()}
-        result.ignored_signature_names = h.load_signature(signature_path, aliases)
+        aliases = {typed_name: alias for alias, typed_name in snapshot.aliases.items()}
+        result.ignored_signature_names = timed(lambda: h.load_signature(
+            signature_path, snapshot.classes, snapshot.roles, aliases))
 
         p_star = os.path.join(run_dir, "gmStar.owl")
         p_gm = os.path.join(run_dir, "gm.owl") if general_module else None
-        stats = _with_deadline(lambda: h.main(path_gm_star=p_star, path_gm=p_gm), deadline)
+        stats = timed(lambda: h.main(path_gm_star=p_star, path_gm=p_gm))
 
-        gm_star = _unescape(_read(p_star), escaped)
-        gm = _unescape(_read(p_gm), escaped) if p_gm else None
+        gm_star = _unescape(_read(p_star), snapshot.aliases)
+        gm = _unescape(_read(p_gm), snapshot.aliases) if p_gm else None
         dm = None
         if deductive_module:
-            dm = _unescape(_with_deadline(lambda: deductive_module_axioms(
-                h, stats["deductive_module_clauses"], ontology, run_dir, deadline), deadline), escaped)
+            dm, n_dm = timed(lambda: deductive_module_axioms(
+                h, stats["deductive_module_clauses"], snapshot, run_dir, deadline))
+            stats["dm"] = {"axioms": n_dm}
+        if deadline is not None and time.time() > deadline:
+            raise GeMoTimeout("time limit reached")
         result.stats.update(stats)
         result.gm_star, result.gm, result.deductive_module = gm_star, gm, dm
         result.status = "ok"
@@ -134,6 +196,9 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         result.status, result.message = "error", f"{type(e).__name__}: {e}"
         return result
     finally:
+        # no Java process of this run may outlive it (time-out, SIGTERM, error)
+        children.terminate()
+        ChildProcesses.set_current(previous)
         result.time_seconds = time.time() - start
         if run_dir and not keep_workspace:
             shutil.rmtree(run_dir, ignore_errors=True)
@@ -146,19 +211,28 @@ def _read(path):
         return f.read()
 
 
-def _with_deadline(fn, deadline):
-    """Run fn; turn func_timeout timeouts and an exceeded overall deadline into GeMoTimeout."""
+def _with_deadline(fn, deadline, children=None):
+    """Run fn; turn func_timeout timeouts and an exceeded overall deadline into GeMoTimeout.
+    The Java processes that fn starts (in func_timeout's worker thread) belong to children."""
     from func_timeout import FunctionTimedOut, func_timeout
     from .pipeline import GeMoTimeout
-    if deadline is None:
+
+    def run():
+        previous = ChildProcesses.set_current(children)
         try:
             return fn()
+        finally:
+            ChildProcesses.set_current(previous)
+
+    if deadline is None:
+        try:
+            return run()
         except FunctionTimedOut as e:
             raise GeMoTimeout(str(e))
     remaining = deadline - time.time()
     if remaining <= 0:
         raise GeMoTimeout("time limit reached")
     try:
-        return func_timeout(remaining, fn)
+        return func_timeout(remaining, run)
     except FunctionTimedOut:
         raise GeMoTimeout("time limit reached")
