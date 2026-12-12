@@ -4,9 +4,8 @@ The pipeline traces the inferences that produced gm* back to clauses of cl(O)
 (horn_encoding / mapback2sub_ont). Those are clauses, not axioms of O. Here every traced
 clause is mapped to the axiom of O it was obtained from:
 
-* a clause containing a negative definer (not D or C) belongs to the same axiom as a clause
-  containing the literal Qr.D (preferably one used in the traced inferences), so we walk up to
-  a "top-level" clause (one without negative definers);
+* only the traced "top-level" clauses (those without a negative definer) need an axiom; a
+  clause not D or C holds trivially once D is read as C_D (see _top_level_ancestors);
 * every axiom of the imports closure of O is normalised on its own (GemoTools split-normalise,
   same normaliser); its top-level clauses, with definers D replaced by (a structural key of)
   C_D, identify it. The traced top-level clauses of cl(O) are keyed the same way and looked up.
