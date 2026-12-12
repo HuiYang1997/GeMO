@@ -1,3 +1,4 @@
+import heapq
 import os, pickle
 from .tools import log
 
@@ -57,13 +58,16 @@ class horn_encoding(object):
         self.answer_literals.add(edge_id)
         return
 
-    def _resolve_all(self, root):
-        """For every atom reachable from root, a set of answer literals from which it was
-        derived. Atoms are first resolved in the order in which they were recorded (every
-        premise of a first-recorded inference was recorded before), which gives every atom a
-        derivation without recursion; further passes then replace a derivation by a smaller
-        one where another recorded inference allows it. Each assigned set derives its atom,
-        so every result is sound."""
+    def _justify(self, root):
+        """One grounded justification (a recorded premise set) for every atom from which root
+        depends and that is derivable from the answer literals, chosen by a Knuth-style
+        generalisation of Dijkstra's algorithm: an atom is justified by the inference of
+        smallest cost, where an answer literal costs 1 and an inference the sum of the costs of
+        its premises (the size of the proof tree, an upper bound of its number of answer
+        literals). Atoms are justified in order of cost and every premise of a chosen inference
+        is justified before its conclusion, so the justifications form an acyclic, grounded
+        proof DAG. Time O(E log E) and memory O(E) for E recorded premise references; no
+        support set is materialised (they are collected once, by _leaves)."""
         reachable, stack = set([root]), [root]
         while stack:
             atom = stack.pop()
@@ -73,60 +77,77 @@ class horn_encoding(object):
                         reachable.add(n)
                         stack.append(n)
 
-        order = [a for a in self.clauses if a in reachable]
-        result = {}
+        literals = self.answer_literals
+        waiting = {}    # atom -> inferences (indices into infs) with this unjustified premise
+        infs = []       # (conclusion, premises)
+        unjustified = []  # number of distinct derived premises of infs[i] not yet justified
+        heap = []
+        for con in self.clauses:
+            if con not in reachable:
+                continue
+            for pre in self.clauses[con]:
+                need = {n for n in pre if n not in literals}
+                if not need <= reachable:  # a premise that is never derived
+                    continue
+                i = len(infs)
+                infs.append((con, pre))
+                unjustified.append(len(need))
+                for n in need:
+                    waiting.setdefault(n, []).append(i)
+                if not need:
+                    heapq.heappush(heap, (float(len(pre)), i))
 
-        def candidate(pre):
-            s = set([])
-            for n in pre:
-                if n in self.answer_literals:
-                    s.add(n)
-                elif n in result:
-                    s |= result[n]
-                else:
-                    return None
-            return s
+        just, cost = {}, {}
+        while heap:
+            c, i = heapq.heappop(heap)
+            con, pre = infs[i]
+            if con in just:
+                continue
+            just[con], cost[con] = pre, c
+            for j in waiting.pop(con, ()):
+                unjustified[j] -= 1
+                if unjustified[j] == 0:
+                    con2, pre2 = infs[j]
+                    if con2 not in just:
+                        heapq.heappush(heap, (sum(1.0 if n in literals else cost[n] for n in pre2), j))
+        return just
 
-        for _ in range(10):
-            changed = False
-            for atom in order:
-                best = result.get(atom)
-                for pre in self.clauses[atom]:
-                    c = candidate(pre)
-                    if c is not None and (best is None or len(c) < len(best)):
-                        best = c
-                if best is not None and (atom not in result or len(best) < len(result[atom])):
-                    result[atom] = best
-                    changed = True
-            if not changed:
-                break
+    def _leaves(self, premise_sets, just):
+        """The answer literals of the proof DAG of just below the given premise sets."""
+        result, seen = set([]), set([])
+        stack = [n for pre in premise_sets for n in pre]
+        while stack:
+            n = stack.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            if n in self.answer_literals:
+                result.add(n)
+            else:
+                stack.extend(just[n])
         return result
 
+    def _grounded(self, node, just):
+        """The recorded inferences of node all of whose premises are derivable."""
+        return [pre for pre in self.clauses[node]
+                if all(n in self.answer_literals or n in just for n in pre)]
+
     def search(self, node, history=None):
-        # a smallest found set of answer literals from which node was derived
+        # a small set of answer literals from which node was derived (one proof)
         assert node in self.clauses
         if node not in self.history_result:
-            self.history_result.update(self._resolve_all(node))
-        return self.history_result.get(node, set([]))
+            just = self._justify(node)
+            self.history_result[node] = self._leaves([just[node]], just) if node in just else set([])
+        return self.history_result[node]
 
     def search_all(self, node, history=None):
-        # union, over all recorded inferences of node, of the derivations of their premises
+        # union, over all recorded inferences of node with derivable premises, of the answer
+        # literals of one proof of each premise
         assert node in self.clauses
         if node in self.history_result_all:
             return self.history_result_all[node]
-        resolved = self._resolve_all(node)
-        result_candidates = set([])
-        for pre in self.clauses[node]:
-            s = set([])
-            for n in pre:
-                if n in self.answer_literals:
-                    s.add(n)
-                elif n in resolved:
-                    s |= resolved[n]
-                else:
-                    break
-            else:
-                result_candidates |= s
+        just = self._justify(node)
+        result_candidates = self._leaves(self._grounded(node, just), just)
         if result_candidates:
             self.history_result_all[node] = result_candidates
         return result_candidates

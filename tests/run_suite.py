@@ -8,6 +8,8 @@ HermiT/LETHE oracle tests/oracle/GeMoOracle.java (compiled on first use):
   * gm*  : O |= gm* (sound) and gm* |= every sampled Sigma-entailment of O and LETHE's UI;
   * dm   : dm subset of O, and the same entailment checks.
 A case fails if GeMo crashes/times out or the oracle reports unsound / lost entailments.
+GeMo is always run from this checkout (whatever the caller's working directory); the
+directory of the gemo package that was run is printed and stored in every --out record.
 (The LETHE uniform interpolant bundled in Ont2clauses.jar is sometimes incomplete itself,
 so 'missing' is reported but only 'unsound' and 'sampled_missing' are counted as failures
 unless --strict is given.)
@@ -61,6 +63,21 @@ def oracle(classes, ont, res, sig, subset=False):
     return {"oracle_error": "no output (result not parsable by OWL API?)"}
 
 
+def gemo_process():
+    """Run GeMo from this checkout: `python -m gemo` puts the working directory first on
+    sys.path, before PYTHONPATH and installed packages, so the child runs in ROOT (all paths
+    passed to it are absolute) and ROOT is also put first on PYTHONPATH."""
+    env = dict(os.environ, PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    return {"cwd": ROOT, "env": env}
+
+
+def loaded_gemo():
+    """Directory of the gemo package that the GeMo subprocesses import."""
+    probe = "import os, gemo; print(os.path.dirname(os.path.abspath(gemo.__file__)))"
+    p = subprocess.run([sys.executable, "-c", probe], stdout=subprocess.PIPE, check=True, **gemo_process())
+    return p.stdout.decode().strip()
+
+
 def run_case(owl, args, classes):
     name = os.path.splitext(os.path.basename(owl))[0]
     sig = os.path.splitext(owl)[0] + ".sig"
@@ -71,14 +88,14 @@ def run_case(owl, args, classes):
     cmd = [sys.executable, "-m", "gemo", owl, sig, "-o", gm, "--summary", summ, "--timeout", str(args.timeout)]
     if args.dm:
         cmd += ["--deductive-module", dm]
-    env = dict(os.environ, PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=args.timeout + 300, env=env)
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=args.timeout + 300,
+                           **gemo_process())
         err = p.stderr.decode("utf-8", "replace")[-600:]
         code = p.returncode
     except subprocess.TimeoutExpired:
         return {"case": name, "status": "hard-timeout", "work": work}
-    rec = {"case": name, "exit": code}
+    rec = {"case": name, "exit": code, "gemo": args.gemo_path}
     if os.path.exists(summ):
         rec["summary"] = json.load(open(summ))
     if code != 0 or not os.path.exists(gm):
@@ -126,8 +143,12 @@ def main():
     ap.add_argument("--out")
     args = ap.parse_args()
 
-    case_dir = args.cases
+    case_dir = os.path.abspath(args.cases) if args.cases else None
     generated_dir = None
+    args.gemo_path = loaded_gemo()
+    if os.path.realpath(args.gemo_path) != os.path.realpath(os.path.join(ROOT, "gemo")):
+        sys.exit(f"run_suite: the GeMo subprocess imports {args.gemo_path}, not {ROOT}/gemo")
+    print(f"gemo: {args.gemo_path}", flush=True)
     if args.generate:
         if not case_dir:
             case_dir = generated_dir = tempfile.mkdtemp(prefix="gemo-cases-")

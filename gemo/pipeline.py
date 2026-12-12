@@ -29,6 +29,9 @@ class traversalH(resolution):
         self.r2non_sig_r = {}
 
         self.horn_encoding = horn_encoding()
+        # trace the deductive module back to the clauses of cl(O) in main() (if False, main()
+        # returns an empty "deductive_module_clauses")
+        self.trace_deductive_module = True
 
     def compute_Sr(self, edgesInStarModule, rolesInStarModule):
         # add original axioms as answer literals
@@ -363,7 +366,7 @@ class traversalH(resolution):
             self.sub_H.hypergraph2ont(path_gm_star, 'gmStar')
 
         # compute deductive module
-        Pe_deductM = self.mapback2sub_ont()
+        Pe_deductM = self.mapback2sub_ont() if self.trace_deductive_module else set()
         size_deductM, len_deductM, max_deductM = self.getDeductLength(Pe_deductM)
         log('length fo gm', len_gm)
         log('len edges gm^*', len_gm_new)

@@ -167,6 +167,7 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         _check_clause_names(h, snapshot)
         h.workspace = os.path.join(run_dir, "hypergraph")
         h.deadline = deadline
+        h.trace_deductive_module = deductive_module
         aliases = {typed_name: alias for alias, typed_name in snapshot.aliases.items()}
         result.ignored_signature_names = timed(lambda: h.load_signature(
             signature_path, snapshot.classes, snapshot.roles, aliases))

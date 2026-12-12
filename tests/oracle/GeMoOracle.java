@@ -21,8 +21,12 @@ import uk.ac.man.cs.lethe.forgetting.AlchTBoxForgetter;
  *   (2) completeness:   RESULT |= every axiom of a uniform interpolant of
  *                       ONTOLOGY for SIGNATURE computed by LETHE, i.e. RESULT
  *                       preserves all Sigma-entailments (Sigma-inseparability);
- *   (3) with --subset:  RESULT is a subset of ONTOLOGY (deductive module).
- * Prints one JSON object on the last line of stdout.
+ *   (3) with --subset:  RESULT is a subset of ONTOLOGY (deductive module): every logical
+ *                       axiom of RESULT, annotations included, is an axiom of the imports
+ *                       closure of ONTOLOGY;
+ *   (4) sampled:        RESULT |= every small Sigma-axiom C <= D of a sample that ONTOLOGY
+ *                       entails.
+ * RESULT stands for its imports closure. Prints one JSON object on the last line of stdout.
  */
 public class GeMoOracle {
     static String esc(String s) {
@@ -69,15 +73,25 @@ public class GeMoOracle {
 
         List<String> problems = new ArrayList<>();
 
-        // (3) subset
-        int notInO = 0;
+        // the result is its imports closure (GeMo writes none, but a result may import axioms)
+        Set<OWLLogicalAxiom> resAxioms = res.getLogicalAxioms(Imports.INCLUDED);
+
+        // (3) subset: every logical axiom of RESULT is an axiom of the imports closure of
+        //     ONTOLOGY, exactly, i.e. including its annotations (OWLAxiom.equals compares
+        //     annotations). not_in_O_ignoring_annotations counts the axioms that are not even
+        //     an axiom of ONTOLOGY with its annotations removed.
+        int notInO = 0, notInOIgnoringAnnotations = 0;
         if (subset) {
-            Set<OWLAxiom> oAx = new HashSet<>();
-            for (OWLAxiom a : ont.getLogicalAxioms(Imports.INCLUDED)) oAx.add(a.getAxiomWithoutAnnotations());
-            for (OWLAxiom ax : res.getLogicalAxioms())
-                if (!oAx.contains(ax.getAxiomWithoutAnnotations())) {
+            Set<OWLAxiom> oAx = new HashSet<>(ont.getLogicalAxioms(Imports.INCLUDED));
+            Set<OWLAxiom> oAxPlain = new HashSet<>();
+            for (OWLAxiom a : oAx) oAxPlain.add(a.getAxiomWithoutAnnotations());
+            for (OWLAxiom ax : resAxioms)
+                if (!oAx.contains(ax)) {
                     notInO++;
-                    if (problems.size() < 10) problems.add("NOT_IN_O: " + ax);
+                    boolean plain = oAxPlain.contains(ax.getAxiomWithoutAnnotations());
+                    if (!plain) notInOIgnoringAnnotations++;
+                    if (problems.size() < 10)
+                        problems.add((plain ? "NOT_IN_O (annotations differ): " : "NOT_IN_O: ") + ax);
                 }
         }
 
@@ -90,20 +104,20 @@ public class GeMoOracle {
         if (!rO.isConsistent()) {
             int lost = resConsistent ? 1 : 0;
             if (lost > 0) problems.add("SAMPLED_SIGMA_ENTAILMENT_LOST: SubClassOf(owl:Thing owl:Nothing) (O is inconsistent)");
-            emit(0, 0, lost, 1, notInO, "inconsistent_O", -1, res.getLogicalAxiomCount(), problems);
+            emit(0, 0, lost, 1, notInO, notInOIgnoringAnnotations, "inconsistent_O", -1, resAxioms.size(), problems);
             return;
         }
 
         // (1) soundness
         int unsound = 0;
-        for (OWLAxiom ax : res.getLogicalAxioms()) {
+        for (OWLAxiom ax : resAxioms) {
             if (!rO.isEntailed(ax)) {
                 unsound++;
                 if (problems.size() < 10) problems.add("NOT_ENTAILED_BY_O: " + ax);
             }
         }
         if (!resConsistent) {  // an inconsistent result entails everything: nothing can be lost
-            emit(unsound, 0, 0, 0, notInO, "inconsistent_result", -1, res.getLogicalAxiomCount(), problems);
+            emit(unsound, 0, 0, 0, notInO, notInOIgnoringAnnotations, "inconsistent_result", -1, resAxioms.size(), problems);
             return;
         }
 
@@ -135,8 +149,16 @@ public class GeMoOracle {
             uiStatus = "ui_error:" + t.getClass().getSimpleName();
         }
 
-        // (4) independent sampled check: small Sigma-axioms C <= D over a pool of
-        //     Sigma-concepts; every one entailed by ONTOLOGY must be entailed by RESULT.
+        // (4) independent sampled check: small Sigma-axioms C <= D over Sigma-concepts; every one
+        //     entailed by ONTOLOGY must be entailed by RESULT. The candidate expressions are
+        //     generated lazily from their index (the full pool has ~8*m*n^2 elements for n
+        //     concept and m role names), in two rounds:
+        //     (a) the first SAMPLE_BUDGET pairs in the fixed order lhs x pool below (all pairs if
+        //         there are fewer), as in earlier versions of this oracle;
+        //     (b) up to SAMPLE_BUDGET further pairs, stratified over the kinds of C and D
+        //         (literal, Er.F, Ar.F, Er.(L1 and L2), Ar.(L1 or L2), A1 and A2), drawn by a
+        //         seeded generator, so that every kind of left-hand side is sampled also when the
+        //         pool exceeds the budget.
         int sampledMissing = 0, sampledChecked = 0;
         {
             List<OWLClassExpression> atoms = new ArrayList<>();
@@ -145,47 +167,188 @@ public class GeMoOracle {
             for (String n : sigRoles) roles.add(df.getOWLObjectProperty(IRI.create(n)));
             List<OWLClassExpression> lits = new ArrayList<>();
             for (OWLClassExpression a : atoms) { lits.add(a); lits.add(df.getOWLObjectComplementOf(a)); }
-            List<OWLClassExpression> pool = new ArrayList<>(lits);
-            pool.add(df.getOWLThing());
-            pool.add(df.getOWLNothing());
             List<OWLClassExpression> fillers = new ArrayList<>(lits);
             fillers.add(df.getOWLThing());
             fillers.add(df.getOWLNothing());
-            for (OWLObjectProperty r : roles)
-                for (OWLClassExpression f : fillers) {
-                    pool.add(df.getOWLObjectSomeValuesFrom(r, f));
-                    pool.add(df.getOWLObjectAllValuesFrom(r, f));
-                    for (OWLClassExpression g : fillers)
-                        if (f != g && lits.contains(f) && lits.contains(g)) {
-                            pool.add(df.getOWLObjectSomeValuesFrom(r, df.getOWLObjectIntersectionOf(f, g)));
-                            pool.add(df.getOWLObjectAllValuesFrom(r, df.getOWLObjectUnionOf(f, g)));
-                        }
-                }
-            List<OWLClassExpression> lhs = new ArrayList<>(pool);
-            for (int i = 0; i < atoms.size(); i++)
-                for (int j = i + 1; j < atoms.size(); j++)
-                    lhs.add(df.getOWLObjectIntersectionOf(atoms.get(i), atoms.get(j)));
+            Samples sm = new Samples(df, atoms, roles, lits, fillers);
             OWLReasoner rM2 = new ReasonerFactory().createReasoner(res);
-            int budget = 4000;
+            Set<OWLAxiom> checked = new HashSet<>();
+            List<OWLAxiom> toCheck = new ArrayList<>();
+
+            // (a) pool = lits, owl:Thing, owl:Nothing, then per role r and filler F in
+            //     lits + {owl:Thing, owl:Nothing}: Er.F, Ar.F, and, if F is a literal, for every
+            //     other literal G: Er.(F and G), Ar.(F or G); lhs = pool, then Ai and Aj (i < j)
+            Seq pool = sm.pool(), lhs = Samples.concat(pool, sm.conj());
+            long budget = SAMPLE_BUDGET;
             outer:
-            for (OWLClassExpression c : lhs)
-                for (OWLClassExpression d : pool) {
-                    if (c.equals(d) || d.isOWLThing() || c.isOWLNothing()) continue;
+            for (long i = 0; i < lhs.size(); i++) {
+                OWLClassExpression c = lhs.get(i);
+                if (c.isOWLNothing()) continue;
+                for (long j = 0; j < pool.size(); j++) {
+                    OWLClassExpression d = pool.get(j);
+                    if (c.equals(d) || d.isOWLThing()) continue;
                     if (budget-- <= 0) break outer;
                     OWLAxiom ax = df.getOWLSubClassOfAxiom(c, d);
-                    sampledChecked++;
-                    if (rO.isEntailed(ax) && !rM2.isEntailed(ax)) {
-                        sampledMissing++;
-                        if (problems.size() < 10) problems.add("SAMPLED_SIGMA_ENTAILMENT_LOST: " + ax);
-                    }
+                    if (checked.add(ax)) toCheck.add(ax);
                 }
+            }
+
+            // (b) strata: kind of C x kind of D; the budget is shared out evenly, smallest strata
+            //     first, a stratum's unused share passing on to the larger ones
+            Seq[] lhsKinds = {sm.litsWith(df.getOWLThing()), sm.restr(true), sm.restr(false),
+                              sm.pairRestr(true), sm.pairRestr(false), sm.conj()};
+            Seq[] rhsKinds = {sm.litsWith(df.getOWLNothing()), sm.restr(true), sm.restr(false),
+                              sm.pairRestr(true), sm.pairRestr(false)};
+            List<Seq[]> strata = new ArrayList<>();
+            for (Seq x : lhsKinds)
+                for (Seq y : rhsKinds)
+                    if (x.size() > 0 && y.size() > 0) strata.add(new Seq[]{x, y});
+            strata.sort(Comparator.comparingDouble(st -> (double) st[0].size() * st[1].size()));
+            long extra = SAMPLE_BUDGET;
+            Random rnd = new Random(20230819L);
+            for (int k = 0; k < strata.size(); k++) {
+                Seq x = strata.get(k)[0], y = strata.get(k)[1];
+                long quota = extra / (strata.size() - k), taken = 0;
+                double size = (double) x.size() * y.size();
+                if (size <= 4.0 * quota) {  // small stratum: all of its pairs, in index order
+                    for (long i = 0; i < x.size() && taken < quota; i++)
+                        for (long j = 0; j < y.size() && taken < quota; j++)
+                            if (addSample(df, x.get(i), y.get(j), checked, toCheck)) taken++;
+                } else {  // large stratum: seeded random pairs
+                    for (long attempt = 0; attempt < 8 * quota && taken < quota; attempt++)
+                        if (addSample(df, x.get(Math.floorMod(rnd.nextLong(), x.size())),
+                                      y.get(Math.floorMod(rnd.nextLong(), y.size())), checked, toCheck))
+                            taken++;
+                }
+                extra -= taken;
+            }
+
+            for (OWLAxiom ax : toCheck) {
+                sampledChecked++;
+                if (rO.isEntailed(ax) && !rM2.isEntailed(ax)) {
+                    sampledMissing++;
+                    if (problems.size() < 10) problems.add("SAMPLED_SIGMA_ENTAILMENT_LOST: " + ax);
+                }
+            }
         }
 
-        emit(unsound, missing, sampledMissing, sampledChecked, notInO, uiStatus, uiSize,
-             res.getLogicalAxiomCount(), problems);
+        emit(unsound, missing, sampledMissing, sampledChecked, notInO, notInOIgnoringAnnotations, uiStatus, uiSize,
+             resAxioms.size(), problems);
     }
 
-    static void emit(int unsound, int missing, int sampledMissing, int sampledChecked, int notInO,
+    static final long SAMPLE_BUDGET = 4000;
+
+    static boolean addSample(OWLDataFactory df, OWLClassExpression c, OWLClassExpression d,
+                             Set<OWLAxiom> checked, List<OWLAxiom> toCheck) {
+        if (c.equals(d) || c.isOWLNothing() || d.isOWLThing()) return false;
+        OWLAxiom ax = df.getOWLSubClassOfAxiom(c, d);
+        if (!checked.add(ax)) return false;
+        toCheck.add(ax);
+        return true;
+    }
+
+    /** A list of class expressions whose elements are built on demand from their index. */
+    interface Seq {
+        long size();
+        OWLClassExpression get(long i);
+    }
+
+    /** The candidate expressions of the sampled check, indexed without being materialised. */
+    static class Samples {
+        final OWLDataFactory df;
+        final List<OWLClassExpression> atoms, lits, fillers;
+        final List<OWLObjectProperty> roles;
+        final long n, m, l, f;  // #atoms, #roles, #literals (2n), #fillers (2n+2)
+
+        Samples(OWLDataFactory df, List<OWLClassExpression> atoms, List<OWLObjectProperty> roles,
+                List<OWLClassExpression> lits, List<OWLClassExpression> fillers) {
+            this.df = df; this.atoms = atoms; this.roles = roles; this.lits = lits; this.fillers = fillers;
+            n = atoms.size(); m = roles.size(); l = lits.size(); f = fillers.size();
+        }
+
+        static Seq of(long size, java.util.function.LongFunction<OWLClassExpression> get) {
+            return new Seq() {
+                public long size() { return size; }
+                public OWLClassExpression get(long i) { return get.apply(i); }
+            };
+        }
+
+        static Seq concat(Seq a, Seq b) {
+            return of(a.size() + b.size(), i -> i < a.size() ? a.get(i) : b.get(i - a.size()));
+        }
+
+        /** The k-th pair (a, b), a < b < size, in lexicographic order. */
+        static long[] pair(long k, long size) {
+            long lo = 0, hi = size - 2;  // largest a with start(a) <= k, start(a) = a*size - a(a+1)/2
+            while (lo < hi) {
+                long mid = (lo + hi + 1) / 2;
+                if (mid * size - mid * (mid + 1) / 2 <= k) lo = mid; else hi = mid - 1;
+            }
+            return new long[]{lo, lo + 1 + k - (lo * size - lo * (lo + 1) / 2)};
+        }
+
+        static long pairs(long size) { return size * (size - 1) / 2; }
+
+        OWLClassExpression lit(long i) { return lits.get((int) i); }
+
+        OWLClassExpression restr(boolean some, OWLObjectProperty r, OWLClassExpression x) {
+            return some ? df.getOWLObjectSomeValuesFrom(r, x) : df.getOWLObjectAllValuesFrom(r, x);
+        }
+
+        /** Er.(L1 and L2) or Ar.(L1 or L2). */
+        OWLClassExpression pairRestr(boolean some, OWLObjectProperty r, long a, long b) {
+            return some ? df.getOWLObjectSomeValuesFrom(r, df.getOWLObjectIntersectionOf(lit(a), lit(b)))
+                        : df.getOWLObjectAllValuesFrom(r, df.getOWLObjectUnionOf(lit(a), lit(b)));
+        }
+
+        Seq litsWith(OWLClassExpression extra) {
+            return of(l + 1, i -> i < l ? lit(i) : extra);
+        }
+
+        Seq restr(boolean some) {
+            return of(m * f, i -> restr(some, roles.get((int) (i / f)), fillers.get((int) (i % f))));
+        }
+
+        Seq pairRestr(boolean some) {
+            long p = pairs(l);
+            return of(m * p, i -> {
+                long[] ab = pair(i % p, l);
+                return pairRestr(some, roles.get((int) (i / p)), ab[0], ab[1]);
+            });
+        }
+
+        Seq conj() {
+            return of(pairs(n), i -> {
+                long[] ab = pair(i, n);
+                return df.getOWLObjectIntersectionOf(atoms.get((int) ab[0]), atoms.get((int) ab[1]));
+            });
+        }
+
+        /** The pool of round (a): lits, owl:Thing, owl:Nothing, then one block per role r: for
+         *  every filler F, Er.F, Ar.F and, if F is a literal, for every other literal G (in
+         *  order) Er.(F and G), Ar.(F or G). */
+        Seq pool() {
+            long head = l + 2, litPart = l * 2 * l, block = litPart + 2 * (f - l);
+            return of(head + m * block, i -> {
+                if (i < l) return lit(i);
+                if (i == l) return df.getOWLThing();
+                if (i == l + 1) return df.getOWLNothing();
+                long j = i - head, w = j % block;
+                OWLObjectProperty r = roles.get((int) (j / block));
+                if (w >= litPart) {
+                    long fi = l + (w - litPart) / 2;
+                    return restr((w - litPart) % 2 == 0, r, fillers.get((int) fi));
+                }
+                long fi = w / (2 * l), x = w % (2 * l);
+                if (x < 2) return restr(x == 0, r, fillers.get((int) fi));
+                long t = (x - 2) / 2, gi = t < fi ? t : t + 1;
+                return x % 2 == 0 ? df.getOWLObjectSomeValuesFrom(r, df.getOWLObjectIntersectionOf(lit(fi), lit(gi)))
+                                  : df.getOWLObjectAllValuesFrom(r, df.getOWLObjectUnionOf(lit(fi), lit(gi)));
+            });
+        }
+    }
+
+    static void emit(int unsound, int missing, int sampledMissing, int sampledChecked, int notInO, int notInOPlain,
                      String uiStatus, int uiSize, int resultSize, List<String> problems) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"unsound\":").append(unsound)
@@ -193,6 +356,7 @@ public class GeMoOracle {
           .append(",\"sampled_missing\":").append(sampledMissing)
           .append(",\"sampled_checked\":").append(sampledChecked)
           .append(",\"not_in_O\":").append(notInO)
+          .append(",\"not_in_O_ignoring_annotations\":").append(notInOPlain)
           .append(",\"ui_status\":\"").append(uiStatus).append("\"")
           .append(",\"ui_size\":").append(uiSize)
           .append(",\"result_size\":").append(resultSize)
