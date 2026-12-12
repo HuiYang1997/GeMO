@@ -51,8 +51,11 @@ Example:
 gemo examples/test.owl examples/sig_test -o -
 ```
 
-Options: `--general-module FILE` (gm), `--timeout SECONDS`, `--keep-workspace DIR`
-(intermediate files), `-v` (algorithm trace on stderr). Exit code: 0 ok, 3 time-out, 1 error.
+Options: `--general-module FILE` (gm), `--timeout SECONDS` (one limit for the whole run,
+including every Java call), `--keep-workspace DIR` (keep the intermediate files, in a new
+subdirectory `run-*` of DIR; by default every run uses a private temporary directory that is
+removed at the end), `-v` (algorithm trace on stderr). Exit code: 0 ok, 3 time-out, 1 error,
+2 usage error.
 
 **Ontology**: any format the OWL API reads (functional syntax, RDF/XML, OWL/XML, ...).
 The ALC part of the TBox is used (role hierarchies, number restrictions, ABox assertions etc.
