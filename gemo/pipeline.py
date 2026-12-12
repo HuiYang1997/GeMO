@@ -379,39 +379,58 @@ class traversalH(resolution):
             "deductive_module_clauses": sorted(Pe_deductM),
         }
 
-    def load_signature(self, path_sig, aliases=None):
-        """Read a signature file.
+    def load_signature(self, path_sig, classes=None, roles=None, aliases=None):
+        """Read a signature file and set signature_c / signature_r.
 
-        Format of the original prototype: first line = concept names, second line = role
-        names, separated by whitespace. Names may be written with or without <...>.
-        Names on further lines are classified with the ontology's signature. Names that
-        do not occur in the (normalised) ontology cannot influence the result and are
-        ignored; they are returned for reporting. aliases maps a name to the name used for
-        it in the clauses (class names renamed by api.escape_clashing_names)."""
+        Format of the original prototype: line 1 = concept names, line 2 = role names,
+        separated by spaces or tabs, written with or without <...>. The two lines are typed
+        strictly: a name on line 1 is used only as a concept name, a name on line 2 only as a
+        role name. Names on further lines are concept names if the ontology has such a class,
+        otherwise role names if it has such an object property.
+
+        classes / roles: the class and object property IRIs of the ontology (imports closure,
+        declarations included), as reported by GemoTools snapshot; default: the names of the
+        clauses. aliases: {('C' | 'R', IRI of the ontology): name used for it in the clauses}
+        (names renamed by GemoTools snapshot). Names are resolved in the namespace of the
+        ontology only, so an internal alias given as a name is not a name of the ontology.
+
+        Returns the names that are not a concept name (line 1), not a role name (line 2) or
+        neither (further lines) of the ontology; they are ignored."""
         aliases = aliases or {}
-        with open(path_sig, 'r', encoding='utf-8-sig') as f:
+        if classes is None:
+            classes = set(self.concepts2id) | {OWL_THING, OWL_NOTHING}
+        if roles is None:
+            roles = set(self.roles2id)
+        with open(path_sig, 'r', encoding='utf-8-sig', newline='') as f:
             lines = re.split(r"\r\n|\n|\r", f.read())
 
-        concepts, roles, unknown = set(), set(), []
+        concepts, role_ids, unknown = set(), set(), []
         for i, line in enumerate(lines):
             for name in re.split(r"[ \t\f\v]+", line):
                 if not name:
                     continue
                 if name.startswith('<') and name.endswith('>'):
                     name = name[1:-1]
-                # the class renaming of escape_clashing_names applies to classes only
-                c_name = aliases.get(name, name)
-                is_c, is_r = c_name in self.concepts2id, name in self.roles2id
-                if is_c and (i != 1 or not is_r):
-                    concepts.add(self.concepts2id[c_name])
-                elif is_r:
-                    roles.add(self.roles2id[name])
-                elif name not in (OWL_THING, OWL_NOTHING, "owl:Thing", "owl:Nothing"):
+                is_c = i != 1 and (name in classes or name in _CONSTANTS)
+                is_r = i == 1 or (i > 1 and not is_c)
+                if is_c:
+                    c_id = self.concepts2id.get(aliases.get(('C', name), name))
+                    if c_id is not None:   # otherwise the class has no logical use in cl(O)
+                        concepts.add(c_id)
+                elif is_r and name in roles:
+                    r_id = self.roles2id.get(aliases.get(('R', name), name))
+                    if r_id is not None:
+                        role_ids.add(r_id)
+                else:
                     unknown.append(name)
 
         self.signature_c = frozenset(concepts)
-        self.signature_r = frozenset(roles)
+        self.signature_r = frozenset(role_ids)
         return unknown
+
+
+# owl:Thing / owl:Nothing: always part of the signature
+_CONSTANTS = (OWL_THING, OWL_NOTHING, "owl:Thing", "owl:Nothing")
 
 
 class GeMoTimeout(Exception):

@@ -35,31 +35,41 @@ class _Clauses(Hypergraph_ont):
             self.unfold_D(D)
 
 
-_INTERN = {}
+# tagged keys: internal top / bottom, class names and restrictions can never be equal
+# (a class with the IRI owl:Nothing is not owl:Nothing)
+_TOP, _BOTTOM = ('top',), ('bottom',)
 
 
-def _definer_key(table, D, memo):
-    """Structural, hash-consed key of C_D (from the LazyCD snapshot of unfold_D): equal for
-    definers whose C_D are equal up to the order of conjuncts and disjuncts. Its size is linear
-    in cl(O), while the string of C_D can be exponentially large."""
-    if D in memo:
-        return memo[D]
-    conjuncts = []
-    for parts in table.conjuncts[D]:
-        if not parts:
-            key = 'owl:Nothing'
-            break
-        conjuncts.append(frozenset(p if isinstance(p, str) else (p[0], p[1], _definer_key(table, p[2], memo))
-                                   for p in parts))
-    else:
-        key = frozenset(conjuncts) if conjuncts else 'owl:Thing'
-    if not isinstance(key, str):
-        key = _INTERN.setdefault(key, len(_INTERN))
-    memo[D] = key
-    return key
+def _definer_keys(table, roots, memo, intern):
+    """Structural, hash-consed keys of C_D (from the LazyCD snapshot of unfold_D) for the
+    definers in roots and below them, stored in memo: equal for definers whose C_D are equal up
+    to the order of conjuncts and disjuncts. A key's size is linear in cl(O), while the string of
+    C_D can be exponentially large. intern (one table per deductive-module computation) numbers
+    the distinct structures. Child first, without recursion."""
+    stack = [(D, False) for D in roots if D not in memo]
+    while stack:
+        D, done = stack.pop()
+        if D in memo:
+            continue
+        if not done:
+            stack.append((D, True))
+            stack.extend((p[2], False) for parts in table.conjuncts[D] for p in parts
+                         if not isinstance(p, str) and p[2] not in memo)
+            continue
+        conjuncts, key = [], None
+        for parts in table.conjuncts[D]:
+            if not parts:
+                key = _BOTTOM
+                break
+            # a part is a rendered literal "<IRI>" / "(not <IRI>)" or a restriction triple
+            conjuncts.append(frozenset(p if isinstance(p, str) else ('restriction', p[0], p[1], memo[p[2]])
+                                       for p in parts))
+        if key is None:
+            key = ('filler', intern.setdefault(frozenset(conjuncts), len(intern))) if conjuncts else _TOP
+        memo[D] = key
 
 
-def _clause_key(h, e_id, memo):
+def _clause_key(h, e_id, memo, intern):
     """Order-insensitive key of a clause without negative definers, with definers D replaced
     by (the structural key of) C_D; plays the role of canonical_axiom(edges2axiom(e, 'gmStar'))."""
     tail = set(h.get_hyperedge_tail(e_id))
@@ -68,16 +78,18 @@ def _clause_key(h, e_id, memo):
     head = set(h.get_hyperedge_head(e_id))
     if len(head) > 1:
         head.discard(-1)
+    restrictions = [h.get_role_and_definer(n) for n in head if isinstance(n, frozenset)]
+    _definer_keys(h.D2CD, [D for D, _ in restrictions], memo, intern)
 
     def lit(n):
         if n == 0:
-            return 'owl:Thing'
+            return _TOP
         if n == -1:
-            return 'owl:Nothing'
+            return _BOTTOM
         if isinstance(n, int):
-            return h.id2concept[n]
+            return ('class', h.id2concept[n])
         D, r = h.get_role_and_definer(n)
-        return ('some' if 'E' in n else 'all', h.role_name(r), _definer_key(h.D2CD, D, memo))
+        return ('restriction', 'some' if 'E' in n else 'all', h.role_name(r), memo[D])
 
     return frozenset(lit(n) for n in tail), frozenset(lit(n) for n in head)
 
@@ -86,11 +98,11 @@ def _has_negative_definer(h, e_id):
     return any(isinstance(n, str) and _INTERNAL_DEFINER.match(n) for n in h.get_hyperedge_tail(e_id))
 
 
-def _top_level_keys(h, edges):
+def _top_level_keys(h, edges, intern):
     keys, memo = set(), {}
     for e in edges:
         if not _has_negative_definer(h, e):
-            keys.add(_clause_key(h, e, memo))
+            keys.add(_clause_key(h, e, memo, intern))
     return keys
 
 
@@ -112,27 +124,20 @@ def _top_level_ancestors(h, e_id, traced=frozenset()):
     return {e_id}
 
 
-def _axiom_lines(path):
-    lines = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            s = line.strip()
-            if (not s or s.startswith("#") or s.startswith("Prefix(") or s.startswith("Ontology(")
-                    or s == ")" or s.startswith("Declaration(")):
-                continue
-            lines.append(s)
-    return lines
-
-
-def deductive_module_axioms(h, traced_clauses, ontology_path, workspace, deadline=None):
-    """Return dm_Sigma(O) as an OWL functional-syntax document (subset of O's logical axioms)."""
+def deductive_module_axioms(h, traced_clauses, snapshot, workspace, deadline=None):
+    """dm_Sigma(O): the axioms of O (exactly as in O, with their annotations) that the traced
+    clauses come from. snapshot: the api.Snapshot of the run (the ontology GeMo read and its
+    renamings). Returns (OWL functional-syntax document, number of axioms)."""
+    if not traced_clauses:
+        return HEADER + "Ontology(\n)\n", 0
     split_dir = os.path.join(workspace, "split")
     shutil.rmtree(split_dir, ignore_errors=True)  # stale files of an earlier run
     run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "split-normalise",
-              os.path.abspath(ontology_path), split_dir], timeout=remaining(deadline))
+              snapshot.path, split_dir], timeout=remaining(deadline))
     with open(os.path.join(split_dir, "count.txt"), encoding="utf-8") as f:
         n_axioms = int(f.read().strip())
 
+    intern = {}   # numbering of the C_D structures, shared by the keys of O and of its axioms
     key2axioms = {}
     for i in range(n_axioms):
         if deadline is not None and remaining(deadline) <= 0:
@@ -141,7 +146,7 @@ def deductive_module_axioms(h, traced_clauses, ontology_path, workspace, deadlin
         if not os.path.exists(cl):
             continue
         g = _Clauses(cl)
-        for key in _top_level_keys(g, g.get_hyperedge_id_set()):
+        for key in _top_level_keys(g, g.get_hyperedge_id_set(), intern):
             key2axioms.setdefault(key, []).append(i)
 
     top, traced = set(), frozenset(traced_clauses)
@@ -151,7 +156,7 @@ def deductive_module_axioms(h, traced_clauses, ontology_path, workspace, deadlin
 
     chosen, unmatched, memo = set(), [], {}
     for e in sorted(top):
-        key = _clause_key(h, e, memo)
+        key = _clause_key(h, e, memo, intern)
         if key in key2axioms:
             chosen.add(key2axioms[key][0])
         else:
@@ -160,8 +165,17 @@ def deductive_module_axioms(h, traced_clauses, ontology_path, workspace, deadlin
         # should not happen; keep the result sound by reporting it
         raise RuntimeError("deductive module: could not map clauses to axioms of O: " + "; ".join(unmatched[:5]))
 
-    body = []
-    for i in sorted(chosen):
-        body.extend(_axiom_lines(os.path.join(split_dir, f"axiom_{i}.owl")))
-    log("deductive module axioms:", len(body))
-    return HEADER + "Ontology(\n" + "\n".join(body) + ("\n" if body else "") + ")\n"
+    # Java writes dm from the axiom objects, undoing the renamings of the snapshot on the OWL
+    # objects (literals and annotations stay exactly as in O)
+    indices = os.path.join(workspace, "dm_axioms.txt")
+    out = os.path.join(workspace, "dm.owl")
+    with open(indices, "w", encoding="utf-8") as f:
+        f.write("".join(f"{i}\n" for i in sorted(chosen)))
+    run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "write-module",
+              split_dir, indices, snapshot.map_path, out], timeout=remaining(deadline))
+    with open(out, encoding="utf-8") as f:
+        text = f.read()
+    with open(out + ".count", encoding="utf-8") as f:
+        count = int(f.read().strip())
+    log("deductive module axioms:", count)
+    return text, count
