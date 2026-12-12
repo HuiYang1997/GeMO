@@ -89,7 +89,7 @@ def run_oracle(classes, ont, res, sig, subset=False, timeout=120):
     cmd = ["java", "-cp", JAR + os.pathsep + classes, "GeMoOracle", str(ont), str(res), str(sig)]
     p = subprocess.run(cmd + (["--subset"] if subset else []), stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL, timeout=timeout, check=True)
-    return json.loads(p.stdout.decode().strip().splitlines()[-1])
+    return json.loads([line for line in p.stdout.decode().splitlines() if line.startswith("{")][-1])
 
 
 def write(path, text):

@@ -2,6 +2,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.*;
+import java.util.concurrent.*;
 
 import org.semanticweb.HermiT.ReasonerFactory;
 import org.semanticweb.owlapi.apibinding.OWLManager;
@@ -126,34 +127,6 @@ public class GeMoOracle {
             return;
         }
 
-        // (2) completeness w.r.t. LETHE's uniform interpolant
-        String uiStatus = "ok";
-        int missing = 0, uiSize = -1;
-        try {
-            OWLOntology ui = new AlchTBoxForgetter().forget(ont, toForget);
-            uiSize = ui.getLogicalAxiomCount();
-            Set<OWLEntity> uiSig = new HashSet<>(ui.getSignature());
-            boolean fresh = false;
-            for (OWLEntity e : uiSig) {
-                if (e.isOWLClass() && (e.asOWLClass().isOWLThing() || e.asOWLClass().isOWLNothing())) continue;
-                if (e.isBuiltIn()) continue;
-                if (!sigNames.contains(e.getIRI().toString())) { fresh = true; break; }
-            }
-            if (fresh) {
-                uiStatus = "ui_has_fresh_names";
-            } else {
-                OWLReasoner rM = new ReasonerFactory().createReasoner(res);
-                for (OWLAxiom ax : ui.getLogicalAxioms()) {
-                    if (!rM.isEntailed(ax)) {
-                        missing++;
-                        if (problems.size() < 10) problems.add("SIGMA_ENTAILMENT_LOST: " + ax);
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            uiStatus = "ui_error:" + t.getClass().getSimpleName();
-        }
-
         // (4) independent sampled check: small Sigma-axioms C <= D over Sigma-concepts; every one
         //     entailed by ONTOLOGY must be entailed by RESULT. The candidate expressions are
         //     generated lazily from their index (the full pool has ~8*m*n^2 elements for n
@@ -237,11 +210,51 @@ public class GeMoOracle {
             }
         }
 
+        // (2) completeness w.r.t. LETHE's uniform interpolant (after (4): LETHE does not always
+        //     terminate, so it gets UI_TIMEOUT_SECONDS in a daemon thread that emit() ends)
+        String uiStatus = "ok";
+        int missing = 0, uiSize = -1;
+        try {
+            ExecutorService lethe = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "lethe");
+                t.setDaemon(true);
+                return t;
+            });
+            Future<OWLOntology> forgetting = lethe.submit(() -> new AlchTBoxForgetter().forget(ont, toForget));
+            OWLOntology ui = forgetting.get(UI_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            uiSize = ui.getLogicalAxiomCount();
+            Set<OWLEntity> uiSig = new HashSet<>(ui.getSignature());
+            boolean fresh = false;
+            for (OWLEntity e : uiSig) {
+                if (e.isOWLClass() && (e.asOWLClass().isOWLThing() || e.asOWLClass().isOWLNothing())) continue;
+                if (e.isBuiltIn()) continue;
+                if (!sigNames.contains(e.getIRI().toString())) { fresh = true; break; }
+            }
+            if (fresh) {
+                uiStatus = "ui_has_fresh_names";
+            } else {
+                OWLReasoner rM = new ReasonerFactory().createReasoner(res);
+                for (OWLAxiom ax : ui.getLogicalAxioms()) {
+                    if (!rM.isEntailed(ax)) {
+                        missing++;
+                        if (problems.size() < 10) problems.add("SIGMA_ENTAILMENT_LOST: " + ax);
+                    }
+                }
+            }
+        } catch (TimeoutException t) {
+            uiStatus = "ui_timeout";
+        } catch (ExecutionException t) {
+            uiStatus = "ui_error:" + t.getCause().getClass().getSimpleName();
+        } catch (Throwable t) {
+            uiStatus = "ui_error:" + t.getClass().getSimpleName();
+        }
+
         emit(unsound, missing, sampledMissing, sampledChecked, notInO, notInOIgnoringAnnotations, uiStatus, uiSize,
              resAxioms.size(), problems);
     }
 
     static final long SAMPLE_BUDGET = 4000;
+    static final long UI_TIMEOUT_SECONDS = 120;
 
     static boolean addSample(OWLDataFactory df, OWLClassExpression c, OWLClassExpression d,
                              Set<OWLAxiom> checked, List<OWLAxiom> toCheck) {
