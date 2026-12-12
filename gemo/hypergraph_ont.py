@@ -318,8 +318,9 @@ class Hypergraph_ont(DirectedHypergraph):
                         for n in tail_nodes:
                             if n not in visited_nodes:
                                 if isinstance(n, str):
-                                    assert n in self.D2QrD
-                                    for QrD in self.D2QrD[n]:
+                                    # a definer whose literal Qr.D only occurred in a dropped
+                                    # tautology has no entry in D2QrD (nothing to visit)
+                                    for QrD in self.D2QrD.get(n, ()):
                                         Q.put(QrD)
                                 else:
                                     Q.put(n)
@@ -505,10 +506,10 @@ class Hypergraph_ont(DirectedHypergraph):
 
         # write signature
         with open(path_sig, 'w') as f1:
-            f1.write("concepts[\n")
+            f1.write("concepts [\n")
             for c in sorted(str(c) for c in sig_c):
                 f1.write(c + '\n')
-            f1.write(']\nroles[\n')
+            f1.write("]\nroles [\n")
             for r in sorted(sig_r):
                 f1.write("" + r + '\n')
             f1.write(']')
@@ -636,8 +637,8 @@ class Hypergraph_ont(DirectedHypergraph):
             else:
                 # n is Qr.D_next
                 D, _ = self.get_role_and_definer(n)
-                assert self.D2CD[n][1] >= 1
-                len_e += self.D2QrD[D][1] + 1
+                assert self.D2CD[D][1] >= 1
+                len_e += self.D2CD[D][1] + 1
 
         return len_e
 

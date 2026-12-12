@@ -40,7 +40,7 @@ class traversalH(resolution):
 
         # preprocessing: compute all set D whose conjunction are empty
         log("Computing S^r...")
-        for r in rolesInStarModule:
+        for r in sorted(rolesInStarModule):
             try:
                 self.extract_Dr(r, self.horn_encoding, edgesInStarModule)
             except FunctionTimedOut:
@@ -86,101 +86,13 @@ class traversalH(resolution):
 
         return False
 
-    def traversal_module(self, available_edges_star):
-        l_original = len(available_edges_star)
-
-        while True:
-            available_edges_star = self.traverse_forward(self.signature_c, available_edges_star,
-                                                         sig_r=set(self.signature_r))
-            if not available_edges_star:
-                return available_edges_star
-            available_edges_star = self.traverse_backward(self.signature_c, available_edges_star)
-            l_new = len(available_edges_star)
-            assert l_new <= l_original
-            if l_new == l_original or l_new == 0:
-                break
-            l_original = l_new
-
-        return available_edges_star
-
-    def traverse_forward_LETHE(self, source_nodes, avaliable_edges=None, flag_top=True):
-        # Pe consist of tracked hyperedges id
-        Pe = set([])
-        # Explicitly tracks the set of visited nodes
-        visited_nodes_no_D = set([])
-
-        Q = Queue()
-        for n in source_nodes:
-            assert self.has_node(n)
-            Q.put(n)
-
-        if self.has_node(0) and flag_top:
-            Q.put(0)
-
-        # traverse all hyperedge and r-edge
-        while not Q.empty():
-            current_node = Q.get()
-            visited_nodes_no_D.add(current_node)
-            for hyperedge_id in self.get_forward_star(current_node):
-                if avaliable_edges and hyperedge_id not in avaliable_edges:
-                    continue
-
-                if hyperedge_id not in Pe:
-                    head_nodes = self.get_hyperedge_head(hyperedge_id)
-                    tail_nodes = set(self.get_hyperedge_tail(hyperedge_id))
-                    # log(head_nodes, tail_nodes)
-                    if tail_nodes.issubset(visited_nodes_no_D):
-                        # log('add')
-                        Pe.add(hyperedge_id)
-
-                        # Traversing a hyperedge in current_node's forward star yields
-                        # the set of head nodes of the hyperedge; visit each head node
-                        for n in head_nodes:
-                            A_n = self.get_concept(n)
-                            r_n = self.get_role(n)
-                            if A_n not in visited_nodes_no_D:
-                                assert A_n == n or A_n[0] == 'D'
-                                if self.has_node(A_n):
-                                    # only add A_n if it is not the definer deduced by r not in signature
-                                    if not r_n or r_n in self.signature_r:
-                                        Q.put(A_n)
-                                    else:
-                                        assert not isinstance(A_n, int)
-                                        assert r_n
-                                        assert r_n not in self.signature_r
-                                        if r_n in self.r2non_sig_r:
-                                            if A_n in self.r2non_sig_r[r_n]:
-                                                self.r2non_sig_r[r_n][A_n].add(n)
-                                            else:
-                                                self.r2non_sig_r[r_n][A_n] = {n}
-                                        else:
-                                            self.r2non_sig_r[r_n] = {A_n: {n}}
-        return Pe
-
-    def traversal_LETHE(self, available_edges):
-        if not available_edges:
-            return set([])
-
-        self.r2non_sig_r = {}
-        Pe = self.traverse_forward_LETHE(self.signature_c, available_edges)
-        assert Pe
-        set_conjunctD = set([])
-        for conjunctD in self.result_conjunctD:
-            for r in self.r2non_sig_r:
-                if conjunctD.issubset(set(self.r2non_sig_r[r].keys())):
-                    set_conjunctD.add(conjunctD)
-
-        log("conjunct of negative D:", set_conjunctD)
-
-        return set_conjunctD
-
     def Rol_D_all_not_in_Sig(self, D):
         # return True if Rol(D) all not in Signature or non-forgettable r
         # (i,e, Rol(D) in the complement of union of Signature and non-forgettable r),
         #
         # False Otherwise
         assert D[0] == 'D'
-        for QrD in self.D2QrD[D]:
+        for QrD in self.D2QrD.get(D, ()):
             r = self.get_role(QrD)
             if r in self.signature_r or r in self.non_forgetable_r:
                 return False
@@ -236,7 +148,9 @@ class traversalH(resolution):
         return True
 
     def step_r_Res(self, set_conjunctD):
-        # r_Res with conjunct in D again
+        """rolE_Sigma(RI_Sigma(O)): add the clauses  not D_1 u ... u not D_n  of D_Sigma(O),
+        apply the r-Rule for the roles outside the signature up to a fixpoint, then delete
+        the clauses that still contain such roles."""
         new_edges_id = set([])
         for conjunctD in set_conjunctD:
             if not self.sub_H.has_hyperedge(conjunctD, {-1}):
@@ -244,9 +158,7 @@ class traversalH(resolution):
                 new_id = self.sub_H.get_hyperedge_id(conjunctD, {-1})
 
                 # horn-encoding
-                log(conjunctD, set_conjunctD, self.result_conjunctD)
                 self.sub_H.horn_coding.add_inferences([frozenset(conjunctD)], f"sub:{new_id}")
-                # if len(conjunctD) == 1:
                 new_edges_id.add(new_id)
         log("subH r_appear:", len(self.sub_H.r_appeared))
         log("subH edges:", len(self.sub_H.get_hyperedge_id_set()))
@@ -261,11 +173,12 @@ class traversalH(resolution):
             log('time out in r_Res')
             return False
 
-        log("new edges:", new_edges_id)
-
-        # delete edges in D^r_\perp or edges contain role not in signature
-        edges_to_delete = {e for e in self.sub_H.get_hyperedge_id_set() if
-                           self.e_has_non_sig_r(e, 'subH') == True or e in new_edges_id}
+        # delete the clauses with a role not in the signature, and the added clauses of
+        # D_Sigma(O) whose definers are excluded from cl_Sigma(O) (as in renew_subH)
+        edges_to_delete = {e for e in self.sub_H.get_hyperedge_id_set()
+                           if self.e_has_non_sig_r(e, 'subH')
+                           or (e in new_edges_id and any(self.Rol_D_parents_all_not_in_Sig(n)
+                                                         for n in self.sub_H.get_hyperedge_tail(e)))}
         for e_id in edges_to_delete:
             self.sub_H.remove_hyperedge(e_id)
 
@@ -282,13 +195,6 @@ class traversalH(resolution):
         Pe_deductM = self.sub_H.horn_coding.search_all(con)
 
         return Pe_deductM
-
-    def computeUIbyLETHE(self, path_ont, sig_path, path_record):
-        self.sub_H.hypergraph2ont(path_ont, 'originalForm')
-        # todo add timeout 650
-        command_UI = f'timeout 600 java -jar test_LETHE.jar {path_ont} {sig_path} {path_record}'
-        os.system(command_UI)
-        return
 
     def D_ELim(self):
         avaliable_r = self.non_forgetable_r | self.signature_r
@@ -326,7 +232,9 @@ class traversalH(resolution):
         subHDefiners = set([])
         for n in self.sub_H.get_node_set():
             if isinstance(n, str):
-                assert n[0] == 'D'
+                if n[0] != 'D':
+                    # a concept written by conD-Elim (A r.bot) or D-Prop, not a definer
+                    continue
                 if not type_delete:
                     subHDefiners.add(n)
             elif isinstance(n, frozenset):
@@ -342,43 +250,6 @@ class traversalH(resolution):
         size_result, len_result, max_len_result = self.sub_H.getLength()
         return size_result, len_result, max_len_result
 
-    def test_LETHE(self, pathSig4UI):
-        # clear computation results of other signatures
-        self.clear()
-
-        # star module
-        available_edges_star = self.star_module(self.signature_r, self.signature_c)
-        l_star = len(available_edges_star)
-        log("star:", l_star)
-
-        rolesInStarModule = set([])
-        for e_id in available_edges_star:
-            rInTail = {self.get_role(n) for n in self.get_hyperedge_tail(e_id) if isinstance(n, frozenset)}
-            rolesInStarModule.update(rInTail)
-
-        flag_Sr = self.compute_Sr(available_edges_star, rolesInStarModule)
-        if flag_Sr == False:
-            return True
-
-        # for each signature, we compute general module over a new sub_H by copying related clauses
-        self.renew_subH(available_edges_star)
-
-        # doing r_Res step
-        edges_after_r_res = self.step_r_Res(self.result_conjunctD)
-        if edges_after_r_res == False:
-            return True
-
-        path_gm = "rolE.owl"
-        path_record_gm = "summary_UIfromRolE_new.csv"
-        self.computeUIbyLETHE(path_gm, pathSig4UI, path_record_gm)
-
-        return
-
-    def recordResult(self):
-        path_gm = os.path.join("gmStar.owl")
-        self.sub_H.hypergraph2ont(path_gm, 'gmStar')
-        return
-
     def main(self, path_gm_star=None, path_gm=None, path_dm_clauses=None):
         """Compute gm*_Sigma(O) (and optionally gm_Sigma(O) and the traced clauses of the
         deductive module) for the loaded clauses and signature.
@@ -393,10 +264,13 @@ class traversalH(resolution):
         l_star = len(available_edges_star)
         log("star:", l_star)
 
+        # roles outside the signature that occur in the star module (role literals Q r.D are
+        # always positive, i.e. in the heads); D_Sigma(O) is computed for these roles
         rolesInStarModule = set([])
         for e_id in available_edges_star:
-            rInTail = {self.get_role(n) for n in self.get_hyperedge_tail(e_id) if isinstance(n, frozenset)}
-            rolesInStarModule.update(rInTail)
+            rolesInStarModule.update(self.get_role(n) for n in self.get_hyperedge_head(e_id)
+                                     if isinstance(n, frozenset))
+        rolesInStarModule -= set(self.signature_r)
 
         flag_Sr = self.compute_Sr(available_edges_star, rolesInStarModule)
         if flag_Sr == False:

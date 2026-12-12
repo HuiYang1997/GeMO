@@ -33,14 +33,16 @@ class resolution(Hypergraph_ont):
 
     @func_set_timeout(600)
     def extract_Dr(self, r, horn_encod, avaliable_edegs):
-        self.sub_H = subH(horn_encod, 'pre')
+        # Horn atoms of this role get their own namespace: edge ids restart at e1 for every role
+        self.sub_H = subH(horn_encod, f'pre[{r}]')
         assert self.sub_H.horn_coding.answer_literals
 
         # find all definers that under role restriction "Q r."
         Definers_r = self.Definers_follow_r(r)
         log("definers follow r", r, Definers_r)
 
-        Pe = self.star_module(avaliable_edegs, Definers_r)
+        # locality module for the definers under r, inside the star module for Sigma
+        Pe = set(self.star_module(set([]), Definers_r)) & set(avaliable_edegs)
         if not Pe:
             return set([])
 
@@ -53,55 +55,50 @@ class resolution(Hypergraph_ont):
             # add edge and record D2
             self.sub_H.add_hyperedge(e_tail, e_head)
 
-            # record the derivation of
-            sub_e_id = "pre:"+self.sub_H.get_hyperedge_id(e_tail, e_head)
+            # record the derivation of the copied edge
+            sub_e_id = f"{self.sub_H.type}:" + self.sub_H.get_hyperedge_id(e_tail, e_head)
             self.sub_H.horn_coding.add_inferences([e_id], sub_e_id)
 
-            # assert tuple_e in self.sub_H.horn_coding.edges2id
             assert e_id in self.sub_H.horn_coding.answer_literals
 
-        # forget all A
-        # resolution by rule r-Res
-        # initial_edges = self.sub_H.get_backward_star(-1)
-        initial_edges = self.sub_H.get_hyperedge_id_set()
-        self.sub_H.resolution(initial_edges)
+        # saturate: eliminate all concept names (A-rule), then the r-Rule up to a fixpoint
+        self.sub_H.resolution(self.sub_H.get_hyperedge_id_set())
 
-        result_subPe = self.get_result("conjunct")
+        result_subPe = self.get_result("conjunct", r)
         log("resulted conjunction of definers:", result_subPe)
 
         return result_subPe
 
-    def get_result(self, type='edge_id'):
-        # final all edges of the form {D_1, ..., D_n}->{-1}
+    def get_result(self, type='edge_id', r=None):
+        """Collect the clauses not D_1 u ... u not D_n of the saturated sub-hypergraph that belong
+        to D_Sigma(O) for the role r (paper, Def. 4 (i)): every D_i occurs under r, and at most
+        one of them occurs only under an existential restriction E r.D_i."""
         result_sube = set([])
         if self.sub_H.has_node(-1):
             for sub_e_id in self.sub_H.get_backward_star(-1):
                 e_tail = self.sub_H.get_hyperedge_tail(sub_e_id)
 
-                if not {1 for n in e_tail if isinstance(n, int)}:
+                if not all(isinstance(n, str) and n[:1] == 'D' for n in e_tail):
                     # we only consider clauses with only negative definers
+                    continue
 
-                    # l_1 is the number of definers that do not appear with \forall
-                    l_1 = len({n for n in e_tail if
-                               not {1 for Q2r in self.D2QrD[n] if 'A' in Q2r}
-                               })
-
-                    # l_e is the number of definers that only appear with \forall
-                    l_2 = len({n for n in e_tail if
-                               not {1 for Q2r in self.D2QrD[n] if 'E' in Q2r}
-                               })
-                    if l_1 < len(e_tail) and l_2 <= 1:
-                        # we require there is at least one D appear with \forall r D
-                        # and at most two D appear with \forall only
-
-                        # horn-encoding
-                        self.sub_H.horn_coding.add_inferences([f"pre:{sub_e_id}"], frozenset(e_tail))
-                        if type == 'edge_id':
-                            result_sube.add(sub_e_id)
-
-                        else:
-                            assert e_tail
-                            result_sube.add(frozenset(e_tail))
+                n_only_exist, ok = 0, True
+                for n in e_tail:
+                    QrDs = self.D2QrD.get(n, ())
+                    has_A = frozenset(['A', r, n]) in QrDs
+                    has_E = frozenset(['E', r, n]) in QrDs
+                    if not (has_A or has_E):
+                        ok = False
+                        break
+                    if not has_A:
+                        n_only_exist += 1
+                if ok and n_only_exist <= 1:
+                    # horn-encoding
+                    self.sub_H.horn_coding.add_inferences([f"{self.sub_H.type}:{sub_e_id}"], frozenset(e_tail))
+                    if type == 'edge_id':
+                        result_sube.add(sub_e_id)
+                    else:
+                        result_sube.add(frozenset(e_tail))
 
         if type != 'edge_id':
             self.result_conjunctD.update(result_sube)
@@ -109,73 +106,12 @@ class resolution(Hypergraph_ont):
         return result_sube
 
     def delete_redundant_conjunct(self):
-        result_sube = list(self.result_conjunctD)
-        result_sube.sort(key=lambda x: len(x))
-        delete_ind = set([])
-        for i in range(len(result_sube)):
-            e_i = result_sube[i]
-            for j in range(i):
-                if j not in delete_ind:
-                    e_j = result_sube[j]
-                    if e_i.issubset(e_j):
-                        delete_ind.add(j)
-
-        self.result_conjunctD = {result_sube[i] for i in range(len(result_sube)) if i not in delete_ind}
+        # keep only the minimal definer sets (paper, Def. 4): a superset of another set is redundant
+        result_sube = sorted(self.result_conjunctD, key=len)
+        kept = []
+        for s in result_sube:
+            if not any(k.issubset(s) for k in kept):
+                kept.append(s)
+        self.result_conjunctD = set(kept)
         return
 
-
-if __name__ == "__main__":
-    # file = "data/pizza/pizza.clauses"
-    ont_path = "data/Ontologies-Less-Than-10000"
-    clauses_path = "data/test_clauses"
-    test_files = os.listdir(ont_path)
-
-    f = open("test_summary_ont_r.csv", 'w')
-    f.write("ontology, r, num_conjunctD\n ")
-    f1 = open("test_summary_ont.csv", 'w')
-    f1.write("ontology, time_cost, num_conjunctD, num_conjunctD(filtered)\n ")
-    log(len(test_files), len(os.listdir(ont_path)))
-    for file in test_files:
-        flag_time_out = False
-
-        file_path = os.path.join(ont_path, file)
-        out_path = os.path.join(clauses_path, file)
-        assert os.path.exists(out_path)
-        if not os.path.exists(out_path):
-            command = f"java -jar Ont2clauses.jar {file_path} {out_path}"
-            os.system(command)
-            time.sleep(1)
-
-        start_t = time.time()
-        h = resolution(out_path)
-        Pe = h.traverse_backward({-1})
-        log('____________________________')
-        log(file, len(Pe))
-
-        h.D = frozenset(h.D2QrD.keys())
-        num_conjunctD = 0
-        for r in h.roles:
-            result_e = h.extract_Dr(r)
-            log(r, len(result_e))
-            # for e in result_e:
-            #     log(h.get_hyperedge_attributes(e))
-            f.write(f"{file},{r},{len(result_e)}\n")
-            num_conjunctD += len(result_e)
-        h.delete_redundant_conjunct()
-        f.flush()
-        f1.write(f"{file}, {time.time() - start_t}, {num_conjunctD},{len(h.result_conjunctD)}\n")
-        # log("time out r, all r", len(time_out_file2r[file]), len(h.roles))
-        log(len(h.new_edge2pre_edges))
-
-    f.close()
-    f1.close()
-    log('finished!')
-
-    # i = 0
-    # for file in time_out_file2r:
-    #     if time_out_file2r[file]:
-    #         i += 1
-    #         out_path = os.path.join(clauses_path, file)
-    #         h = resolution(out_path)
-    #         log(f"{file}, {len(time_out_file2r[file])}, {len(h.roles)}")
-    # log(i, len(time_out_file2r))

@@ -41,7 +41,7 @@ class horn_encoding(object):
         self.history_result_all = {}
 
     def add_inferences(self, pre, con):
-        log(pre, con)
+
         pre_frozen = frozenset(pre)
         for item in pre:
             assert item in self.clauses or item in self.answer_literals
@@ -57,73 +57,76 @@ class horn_encoding(object):
         self.answer_literals.add(edge_id)
         return
 
-    def search(self, node, history=None):
-        if history is None:
-            history = set([])
+    def _resolve_all(self, root):
+        """For every atom reachable from root, a set of answer literals from which it was
+        derived. Atoms are first resolved in the order in which they were recorded (every
+        premise of a first-recorded inference was recorded before), which gives every atom a
+        derivation without recursion; further passes then replace a derivation by a smaller
+        one where another recorded inference allows it. Each assigned set derives its atom,
+        so every result is sound."""
+        reachable, stack = set([root]), [root]
+        while stack:
+            atom = stack.pop()
+            for pre in self.clauses.get(atom, ()):
+                for n in pre:
+                    if n not in reachable and n in self.clauses and n not in self.answer_literals:
+                        reachable.add(n)
+                        stack.append(n)
 
-        assert node in self.clauses
-        if node in self.history_result:
-            return self.history_result[node]
+        order = [a for a in self.clauses if a in reachable]
+        result = {}
 
-        new_history = history | {node}
-
-        result_candidates, l_candidate = set([]), 0
-        premises_filtered = set([frozenset(s) for s in self.clauses[node]])
-        for pre_list in premises_filtered:
-            result_current = set([])
-            for n in pre_list:
+        def candidate(pre):
+            s = set([])
+            for n in pre:
                 if n in self.answer_literals:
-                    result_current.add(n)
+                    s.add(n)
+                elif n in result:
+                    s |= result[n]
                 else:
-                    if n not in new_history:
-                        new_result = self.search(n, new_history)
-                        # result_current.update(new_result)
-                        if new_result:
-                            result_current.update(new_result)
-                        else:
-                            break
-                    else:
-                        break
-            else:
-                if l_candidate == 0 or len(result_current) < l_candidate:
-                    result_candidates, l_candidate = result_current, len(result_current)
+                    return None
+            return s
 
-        if result_candidates:
-            self.history_result[node] = result_candidates
+        for _ in range(10):
+            changed = False
+            for atom in order:
+                best = result.get(atom)
+                for pre in self.clauses[atom]:
+                    c = candidate(pre)
+                    if c is not None and (best is None or len(c) < len(best)):
+                        best = c
+                if best is not None and (atom not in result or len(best) < len(result[atom])):
+                    result[atom] = best
+                    changed = True
+            if not changed:
+                break
+        return result
 
-        return result_candidates
+    def search(self, node, history=None):
+        # a smallest found set of answer literals from which node was derived
+        assert node in self.clauses
+        if node not in self.history_result:
+            self.history_result.update(self._resolve_all(node))
+        return self.history_result.get(node, set([]))
 
     def search_all(self, node, history=None):
-        if history is None:
-            history = set([])
-
+        # union, over all recorded inferences of node, of the derivations of their premises
         assert node in self.clauses
         if node in self.history_result_all:
             return self.history_result_all[node]
-
-        new_history = history | {node}
-
+        resolved = self._resolve_all(node)
         result_candidates = set([])
-        premises_filtered = set([frozenset(s) for s in self.clauses[node]])
-        for pre_list in premises_filtered:
-            result_current = set([])
-            for n in pre_list:
+        for pre in self.clauses[node]:
+            s = set([])
+            for n in pre:
                 if n in self.answer_literals:
-                    result_current.add(n)
+                    s.add(n)
+                elif n in resolved:
+                    s |= resolved[n]
                 else:
-                    if n not in new_history:
-                        new_result = self.search(n, new_history)
-                        # result_current.update(new_result)
-                        if new_result:
-                            result_current.update(new_result)
-                        else:
-                            break
-                    else:
-                        break
+                    break
             else:
-                result_candidates.update(result_current)
-
+                result_candidates |= s
         if result_candidates:
             self.history_result_all[node] = result_candidates
-
         return result_candidates

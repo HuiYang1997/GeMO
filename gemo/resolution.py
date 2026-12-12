@@ -1,5 +1,6 @@
 # from halp.directed_hypergraph import DirectedHypergraph
 import copy
+import time
 
 from .hypergraph_ont import Hypergraph_ont
 from itertools import product
@@ -28,6 +29,7 @@ class subH(Hypergraph_ont):
         self.nodes2degree = {}
 
         self.type = type
+        self.derived_clauses = set([])
 
         self.horn_coding = horn_encoding()
         if horn_ENCODE:
@@ -63,57 +65,48 @@ class subH(Hypergraph_ont):
         # return key of self.nodes2degree with the smallest value
         return min(self.nodes2degree, key=self.nodes2degree.get)
 
+    @staticmethod
+    def canon_clause(tail, head):
+        """Normal form of a derived clause tail -> head (tail = negative, head = positive
+        literals). 0 (top) is neutral in a tail and -1 (bottom) in a head; an empty tail is
+        written {0} and an empty head {-1}. Returns None for a tautology."""
+        tail = set(tail) - {0}
+        head = set(head) - {-1}
+        if tail & head or 0 in head or -1 in tail:
+            return None
+        return (tail or {0}), (head or {-1})
+
+    def add_derived_clause(self, tail, head, pre_edges):
+        """Add the conclusion tail -> head of an inference with premises pre_edges (Horn atoms)
+        and record the inference. Returns the new edge id, or None if the conclusion is a
+        tautology or already present."""
+        clause = self.canon_clause(tail, head)
+        if clause is None:
+            return None
+        tail, head = clause
+        key = (frozenset(tail), frozenset(head))
+        if key in self.derived_clauses or self.has_hyperedge(tail, head):
+            # a derived clause is added once: if it was deleted later (subsumed, or containing
+            # an eliminated symbol), deriving it again adds nothing; this also makes the
+            # saturation loops terminate
+            return None
+        self.derived_clauses.add(key)
+        self.add_hyperedge(tail, head)
+        new_id = self.get_hyperedge_id(tail, head)
+        self.horn_coding.add_inferences(pre_edges, f"{self.type}:{new_id}")
+        return new_id
+
     def combine_two_edge_by_A(self, e_b, e_f, A):
-        # apply A-rule for A with two clauses corresponding to hyperedge e_b, e_f
+        # A-rule on the concept name A: e_b has A in its head (C1 u A), e_f has A in its tail
+        # (C2 u not A); the conclusion is C1 u C2
+        new_tail = (set(self.get_hyperedge_tail(e_b)) | set(self.get_hyperedge_tail(e_f))) - {A}
+        new_head = (set(self.get_hyperedge_head(e_b)) | set(self.get_hyperedge_head(e_f))) - {A}
+        nodes_to_renew = (new_tail | new_head) - {0, -1}
+
         new_edges = set([])
-        nodes_to_renew = set([])
-
-        tail_b = self.get_hyperedge_tail(e_b)
-        if tail_b != {0}:
-            new_tail = copy.deepcopy(tail_b)
-        else:
-            new_tail = set([])
-
-        tail_f = self.get_hyperedge_tail(e_f)
-        assert tail_f != {0}
-        new_tail.update(tail_f)
-        new_tail.remove(A)
-        nodes_to_renew.update(new_tail)
-        if not new_tail:
-            new_tail = {0}
-
-
-
-        new_head = self.get_hyperedge_head(e_f)
-        # assert A not in new_head
-        new_head.update(self.get_hyperedge_head(e_b))
-        new_head.remove(A)
-        if -1 in new_head and len(new_head) > 1:
-            new_head.remove(-1)
-        # if not new_head:
-        #     new_head = {-1}
-
-        nodes_to_renew.update(new_head)
-
-        if new_head & new_tail:
-            log(self.get_hyperedge_attributes(e_b), self.get_hyperedge_attributes(e_f))
-            log("trivial loop generated", new_tail, new_head)
-        else:
-            if not self.has_hyperedge(new_tail, new_head):
-                log(self.get_hyperedge_attributes(e_f), self.get_hyperedge_attributes(e_b))
-                self.add_hyperedge(new_tail, new_head)
-                assert new_tail
-                new_id = self.get_hyperedge_id(new_tail, new_head)
-                new_edges.add(new_id)
-                log("new edge", new_id, new_tail, new_head)
-
-                # record and Horn-encode resolution process
-                pre_edges = [f"{self.type}:{e_b}", f"{self.type}:{e_f}"]
-                con = f"{self.type}:{new_id}"
-                self.horn_coding.add_inferences(pre_edges, con)
-            else:
-                log('already generated')
-
+        new_id = self.add_derived_clause(new_tail, new_head, [f"{self.type}:{e_b}", f"{self.type}:{e_f}"])
+        if new_id is not None:
+            new_edges.add(new_id)
         return nodes_to_renew, new_edges
 
     def forget_one(self, A, orginalEdges, avaliableEdges):
@@ -135,25 +128,26 @@ class subH(Hypergraph_ont):
 
         return new_edges
 
-    @func_set_timeout(10)
-    def deleteRedundantEdges(self):
+    def deleteRedundantEdges(self, time_budget=10.0):
+        # delete clauses subsumed by another clause; this is only an optimisation, so it stops
+        # (keeping the remaining clauses) once the time budget is used up
+        deadline = time.monotonic() + time_budget
         list_signature = list(self.get_node_set())
-        list_signature.sort(key=lambda x:  len(self.get_forward_star(x)) if self.has_node(x) else 0)
+        list_signature.sort(key=lambda x: len(self.get_forward_star(x)) if self.has_node(x) else 0)
         for n in list_signature:
-            #log('forgetting:', n)
+            if time.monotonic() > deadline:
+                log('subsumption deletion stopped (time budget used)')
+                break
             if self.has_node(n):
                 edgesBContain_n = set(self.get_forward_star(n))
-                #log(edgesBContain_n)
                 if len(edgesBContain_n) > 1:
                     self.filter_redundancy_new(edgesBContain_n)
         return
 
     @func_set_timeout(600)
     def forget_new(self, orginalEdges, signature_c):
-        # forget all concepts except definer and \perp
-        assert signature_c
-
-        # forget all nodes that are not definers or in signature or signature
+        # forget (by the A-rule) all concept names except those in signature_c; definers,
+        # top and bottom are kept. signature_c may be empty.
         nodes_list = [n for n in self.get_node_set() if isinstance(n, int)
                       and n != -1 and n != 0 and (n not in signature_c)]
 
@@ -161,50 +155,11 @@ class subH(Hypergraph_ont):
 
         self.nodes2forget = tuple(nodes_list)
         log("nodes to forget", self.nodes2forget)
-        avaliable_egdes = orginalEdges
         for n in self.nodes2forget:
-            assert n not in signature_c
-            #log('forget :', n)
-            self.forget_one(n, orginalEdges, avaliable_egdes)
+            self.forget_one(n, orginalEdges, orginalEdges)
             self.remove_node(n)
 
         self.deleteRedundantEdges()
-        # #
-        # list_signature = list(self.get_node_set())
-        # list_signature.sort(key=lambda x:  len(self.get_forward_star(x)) if self.has_node(x) else 0)
-        # for n in list_signature:
-        #     #print('forgetting:', n)
-        #     if self.has_node(n):
-        #         edgesBContain_n = set(self.get_forward_star(n))
-        #         #print(edgesBContain_n)
-        #         if len(edgesBContain_n) > 1:
-        #             self.filter_redundancy_new(edgesBContain_n)
-
-        # list_signature.sort()
-        # edge2delete = set([])
-        # while True:
-        #     flag_new = False
-        #     for n in list_signature:
-        #         log('forgetting:', n)
-        #         if self.has_node(n):
-        #             edgesBContain_n = set(self.get_forward_star(n))
-        #             log(edgesBContain_n)
-        #             if len(edgesBContain_n) > 1:
-        #                 self.filter_redundancy_new(edgesBContain_n)
-        #                 # edge2delete.update(self.filter_redundancy_new(edgesContain_n))
-        #
-        #             # edgesFContain_n = set(self.get_forward_star(n))
-        #             # if len(edgesFContain_n) > 1:
-        #             #     if self.filter_redundancy_new(edgesFContain_n):
-        #             #         flag_new = True
-        #             # edge2delete.update(self.filter_redundancy_new(edgesContain_n))
-        #
-        #     # self.remove_hyperedges(edge2delete)
-        #     if not flag_new:
-        #         break
-        #
-        # self.writeours('resultOfAres1.txt')
-
         return
 
     def check(self):
@@ -268,124 +223,11 @@ class subH(Hypergraph_ont):
 
         out_file.close()
 
-    @func_set_timeout(600)
-    def forget_new_0(self, orginalEdges, signature_c):
-        # restricted to edges in the original ontology and do not contain literal of the form QrA
-        new_edges = copy.deepcopy(orginalEdges)
-
-        while new_edges:
-            # first resolution over A
-            new_edges_next = self.forget_one_edge(new_edges, orginalEdges, signature_c)
-
-            # # only care about edges of the form C\sqsubseteq \bot
-            # new_edges = new_edges_next.intersection(self.get_backward_star(-1))
-            new_edges = new_edges_next
-        return
-
-    def forget_one_edge(self, new_edges, originalEdges, signature_c):
-        updated_edges = set([])
-        processed_pairs = set([])
-
-        while new_edges:
-            new_edges_next = set([])
-            for e in new_edges:
-                # apply A-rule for concept names in tail of e
-                e_tail = set(self.get_hyperedge_tail(e)) - signature_c
-
-                for n in e_tail:
-                    if isinstance(n, str) or n == 0:
-                        # ignore definers and top
-                        continue
-
-                    for e_b in set(self.get_backward_star(n)) & originalEdges:
-                        if f"{e_b}+{e}" not in processed_pairs:
-                            _, new_edges = self.combine_two_edge_by_A(e_b, e, n)
-                            processed_pairs.add(f"{e_b}+{e}")
-                            new_edges_next.update(new_edges)
-
-                # apply A-rule for concept names in head of e
-                for n in self.get_hyperedge_head(e):
-                    if isinstance(n, int) and n != -1:
-                        for e_b in self.get_forward_star(n) & originalEdges:
-                            if f"{e}+{e_b}" not in processed_pairs:
-                                _, new_edges = self.combine_two_edge_by_A(e, e_b, n)
-                                processed_pairs.add(f"{e}+{e_b}")
-                                new_edges_next.update(new_edges)
-
-            updated_edges.update(new_edges_next)
-            new_edges = new_edges_next
-
-        return updated_edges
-
-    @func_set_timeout(600)
-    def forget(self, signature_c=None):
-        # forget all concepts except definer and \perp
-
-        # initialize self.nodes2degree
-        if signature_c is None:
-            signature_c = set([])
-
-        # forget all nodes that are not definers or in signature or signature
-        self.nodes2degree = {n: len(self.get_forward_star(n)) * len(self.get_backward_star(n)) for n in
-                             self.node_iterator() if isinstance(n, int) and n != -1 and n != 0 and n not in signature_c}
-
-        # forget all nodes with degree 0
-        nodes_to_delete = set()
-        for A in self.nodes2degree:
-            if self.nodes2degree[A] == 0:
-                self.forget_one(A)
-                nodes_to_delete.add(A)
-
-        for A in nodes_to_delete:
-            del self.nodes2degree[A]
-
-        # forget rest nodes
-        log('node_to_forget:', len(self.nodes2degree.keys()))
-        while self.nodes2degree:
-            assert -1 not in self.nodes2degree
-            A = self.get_minimal_nodes()
-
-            # filter redundant edges
-            backward_A = self.get_backward_star(A)
-            if len(backward_A) > 5:
-                self.filter_redundancy(backward_A)
-            forward_A = self.get_forward_star(A)
-            if len(forward_A) > 5:
-                self.filter_redundancy(forward_A)
-
-            self.forget_one(A)
-            if A in self.nodes2degree:
-                del self.nodes2degree[A]
-
-        return
-
-    def filter_redundancy(self, set_e):
-        # delete redundant hyperedges (i.e., it is a strict super set of another edges)
-        set_e = list(set_e)
-        set_e.sort(key=lambda x: len(self.get_hyperedge_head(x)))
-        delete_ind = set([])
-        for i in range(len(set_e)):
-            e_i = set_e[i]
-            for j in range(i):
-                if j not in delete_ind:
-                    e_j = set_e[j]
-                    if self.smaller(e_i, e_j):
-                        delete_ind.add(j)
-
-        for ind in delete_ind:
-            self.remove_hyperedge(set_e[ind])
-        return
-
     def filter_redundancy_new(self, setEdges):
-        # delete redundant hyperedges (i.e., it is a strict super set of another edges)
+        # delete hyperedges subsumed by another one (top in tails and bottom in heads are neutral)
         set_e = list(setEdges)
-        set_e.sort(key=lambda x:
-        (
-            len(self.get_hyperedge_tail(x)),
-            len(set(self.get_hyperedge_head(x)).difference({-1}))
-        )
-                   )
-        # set_e.sort()
+        set_e.sort(key=lambda x: (len(set(self.get_hyperedge_tail(x)) - {0}),
+                                  len(set(self.get_hyperedge_head(x)) - {-1})))
         delete_ind = set([])
         for i in range(1, len(set_e)):
             e_i = set_e[i]
@@ -393,318 +235,189 @@ class subH(Hypergraph_ont):
                 if j not in delete_ind:
                     e_j = set_e[j]
                     if self.smaller(e_j, e_i):
-                        #log(self.get_hyperedge_attributes(e_j), self.get_hyperedge_attributes(e_i))
                         delete_ind.add(i)
+                        break
 
         for ind in delete_ind:
             self.remove_hyperedge(set_e[ind])
 
         return False
 
-
     def smaller(self, e1, e2):
-        # determine whether hyperedges e1 is a subset of e2
-        tail1, tail2 = set(self.get_hyperedge_tail(e1)), set(self.get_hyperedge_tail(e2))
-        assert len(tail1) <= len(tail2)
-        if tail1.issubset(tail2) or 0 in tail1:
-            head1, head2 = set(self.get_hyperedge_head(e1)), set(self.get_hyperedge_head(e2))
-            if head1.issubset(head2) or -1 in head1:
+        # does the clause of e1 subsume the clause of e2 (tail1 <= tail2 and head1 <= head2,
+        # modulo top in tails and bottom in heads)?
+        tail1 = set(self.get_hyperedge_tail(e1)) - {0}
+        tail2 = set(self.get_hyperedge_tail(e2)) - {0}
+        if tail1.issubset(tail2):
+            head1 = set(self.get_hyperedge_head(e1)) - {-1}
+            head2 = set(self.get_hyperedge_head(e2)) - {-1}
+            if head1.issubset(head2):
                 # record the derivation of e2 from e_1 as inference
                 self.horn_coding.add_inferences([f"{self.type}:{e1}"], f"{self.type}:{e2}")
                 return True
 
         return False
 
-    def r_Res_one_turn_forall(self, e):
-        # apply r-Res rule for conjunctD as tail of e
-        updated_edges = set([])
-        e_tail = list(self.get_hyperedge_tail(e))
-        if not {n for n in e_tail if isinstance(n, int)}:
-            # ignore case edge e in not of the form D_1 \sqcap \cdots \sqcap  Dn \sqsubseteq \bot
-            return updated_edges
+    @staticmethod
+    def is_definer(n):
+        return isinstance(n, str) and n[:1] == 'D'
 
-        allDefiners = {n for n in self.get_node_set() if isinstance(n, str)}
+    def is_definer_clause(self, e):
+        # is e of the form  not D1 u ... u not Dn  (D1 n ... n Dn <= bottom)?
+        return (self.get_hyperedge_head(e) == {-1}
+                and all(self.is_definer(n) for n in self.get_hyperedge_tail(e)))
 
-        for r in self.r_appeared - self.sig_r:
-            candidate_edges_r, list_nodes_r = [], []
-            for j in range(len(e_tail)):
-                n_j = frozenset(['A', r, e_tail[j]])
-                if self.has_node(n_j):
-                    candidate_edges_r.append(list(self.get_backward_star(n_j)))
-                    list_nodes_r.append(n_j)
-                else:
-                    break
-            else:
-                definerUnderForall_r = {n for n in allDefiners if self.has_node(frozenset(['E', r, n]))}
-                eHasExistDef = set([])
-                for nDef in definerUnderForall_r:
-                    nExistDef = frozenset(['E', r, nDef])
-                    eHasExistDef.update(self.get_backward_star(nExistDef))
-
-                for edges_list in product(*candidate_edges_r):
-                    if len(edges_list) != len(set(edges_list)):
-                        # we do not allow repeat edges in edge_list
-                        log('repeat edges appear :', edges_list)
+    def apply_role_rule(self, list_nodes, e_neg, extra_head=()):
+        """One application scheme of the r-Rule / conD-Elim (paper, Fig. 2 and 3).
+        list_nodes[k] is the role literal Q r.D_k resolved in the k-th premise, e_neg the clause
+        not D_1 u ... u not D_n. For every choice of premises C_k u list_nodes[k] the conclusion
+        C_1 u ... u C_n u extra_head is added. The conclusions are built premise by premise;
+        partial conclusions that are equal are merged and tautological ones dropped (adding
+        literals keeps them tautological). Returns the ids of the new edges."""
+        # partial conclusion (tail, head) -> premise edges used for it
+        partial = {(frozenset(), frozenset(extra_head)): ()}
+        for node in list_nodes:
+            nxt = {}
+            for e_k in self.get_backward_star(node):
+                tail_k = frozenset(self.get_hyperedge_tail(e_k)) - {0}
+                head_k = frozenset(self.get_hyperedge_head(e_k)) - {node, -1}
+                for (tail, head), premises in partial.items():
+                    if e_k in premises:
+                        # one clause used twice: the conclusion contains that premise
                         continue
+                    new_tail, new_head = tail | tail_k, head | head_k
+                    if new_tail & new_head:
+                        continue
+                    key = (new_tail, new_head)
+                    if key not in nxt:
+                        nxt[key] = premises + (e_k,)
+            partial = nxt
+            if not partial:
+                return set([])
 
-                    for eExistDef in eHasExistDef - set(edges_list):
-                        new_tail = self.get_hyperedge_tail(eExistDef)
-                        new_head = {n for n in self.get_hyperedge_head(eExistDef) if
-                                    not isinstance(n, frozenset) or (r not in n and 'E' not in n)}
-                        pre_edges = [f"{self.type}:{eExistDef}"]
-                        for k in range(len(edges_list)):
-                            # record resolution process (the premise set)
-                            tail_k, head_k_o = self.get_hyperedge_tail(edges_list[k]), self.get_hyperedge_head(
-                                edges_list[k])
-                            pre_edges.append(f"{self.type}:{edges_list[k]}")
-
-                            new_tail.update(tail_k)
-                            head_k = set(head_k_o)
-                            head_k.remove(list_nodes_r[k])
-                            new_head.update(head_k)
-
-                        if not self.has_hyperedge(new_tail, new_head):
-                            assert not new_tail & new_head
-                            self.add_hyperedge(new_tail, new_head)
-                            con = self.get_hyperedge_id(new_tail, new_head)
-                            updated_edges.add(con)
-
-                            # horn encoding the resolution process
-                            con_record = f"{self.type}:{con}"
-                            self.horn_coding.add_inferences(pre_edges, con_record)
-
+        updated_edges = set([])
+        for (tail, head), premises in partial.items():
+            pre_edges = [f"{self.type}:{e_neg}"] + [f"{self.type}:{e_k}" for e_k in premises]
+            new_id = self.add_derived_clause(tail, head, pre_edges)
+            if new_id is not None:
+                updated_edges.add(new_id)
         return updated_edges
+
+    def role_rule_premise_patterns(self, e_tail, r):
+        """The literal patterns for which the clause not D_1 u ... u not D_n (definers e_tail)
+        licenses an r-Rule step for role r:
+          (a) E r.D_i together with A r.D_j for all j != i  (K_D = not D_1 u ... u not D_n);
+          (b) E r.X (any X) together with A r.D_j for all j  (K_D = not D_2 u ... u not D_n)."""
+        patterns = []
+        for i in range(len(e_tail)):
+            n_i = frozenset(['E', r, e_tail[i]])
+            if not self.has_node(n_i):
+                continue
+            list_nodes = [n_i]
+            for j in range(len(e_tail)):
+                if j != i:
+                    n_j = frozenset(['A', r, e_tail[j]])
+                    if not self.has_node(n_j):
+                        break
+                    list_nodes.append(n_j)
+            else:
+                patterns.append(list_nodes)
+
+        forall_nodes = []
+        for D in e_tail:
+            n_j = frozenset(['A', r, D])
+            if not self.has_node(n_j):
+                break
+            forall_nodes.append(n_j)
+        else:
+            for n in list(self.get_node_set()):
+                if (isinstance(n, frozenset) and 'E' in n and self.get_role(n) == r
+                        and self.get_role_and_definer(n)[0] not in e_tail):
+                    patterns.append([n] + forall_nodes)
+        return patterns
 
     def r_Res_one_turn(self, e):
-        # apply r-Res rule for conjunctD as tail of e
+        # r-Rule for every role r not in the signature, with the clause e = not D_1 u ... u not D_n
         updated_edges = set([])
-        e_tail = list(self.get_hyperedge_tail(e))
-        if not {n for n in e_tail if isinstance(n, int)}:
-            # ignore case edge e in not of the form D_1 \sqcap \cdots \sqcap  Dn \sqsubseteq \bot
+        if not self.has_hyperedge_id(e) or not self.is_definer_clause(e):
             return updated_edges
-
+        e_tail = sorted(self.get_hyperedge_tail(e))
         for r in self.r_appeared - self.sig_r:
-            for i in range(len(e_tail)):
-                n_i = frozenset(['E', r, e_tail[i]])
-                if self.has_node(n_i):
-                    candidate_edges, list_nodes = [list(self.get_backward_star(n_i))], [n_i]
-                    for j in range(len(e_tail)):
-                        if j != i:
-                            n_j = frozenset(['A', r, e_tail[j]])
-                            if self.has_node(n_j):
-                                candidate_edges.append(list(self.get_backward_star(n_j)))
-                                list_nodes.append(n_j)
-                            else:
-                                break
-                    else:
-                        for edges_list in product(*candidate_edges):
-                            if len(edges_list) != len(set(edges_list)):
-                                # we do not allow repeat edges in edge_list
-                                log('repeat edges appear :', edges_list)
-                                continue
-                            new_tail, new_head = set([]), set([])
-                            pre_edges = []
-                            for k in range(len(edges_list)):
-                                # record resolution process (the premise set)
-                                tail_k, head_k_o = self.get_hyperedge_tail(edges_list[k]), self.get_hyperedge_head(
-                                    edges_list[k])
-                                pre_edges.append(f"{self.type}:{edges_list[k]}")
-
-                                if tail_k:
-                                    new_tail.update(tail_k)
-                                head_k = set(head_k_o)
-                                head_k.remove(list_nodes[k])
-                                new_head.update(head_k)
-
-                            if not new_tail:
-                                new_tail = {0}
-
-                            if not self.has_hyperedge(new_tail, new_head):
-                                assert not new_tail & new_head
-                                self.add_hyperedge(new_tail, new_head)
-                                con = self.get_hyperedge_id(new_tail, new_head)
-                                updated_edges.add(con)
-
-                                # horn encoding the resolution process
-                                con_record = f"{self.type}:{con}"
-                                self.horn_coding.add_inferences(pre_edges, con_record)
-
-        return updated_edges
-
-    def apply_D_rule(self, list_nodes, candidate_edges):
-        updated_edges = set([])
-        for edges_list in product(*candidate_edges):
-            if len(edges_list) != len(set(edges_list)):
-                # we do not allow repeat edges in edge_list
-                log('repeat edges appear :', edges_list)
-                continue
-            new_tail, new_head = set([]), set([])
-            pre_edges = []
-            for k in range(len(edges_list)):
-                # record resolution process (the premise set)
-                tail_k, head_k_o = self.get_hyperedge_tail(edges_list[k]), self.get_hyperedge_head(
-                    edges_list[k])
-                pre_edges.append(f'{self.type}:{edges_list[k]}')
-                # pre_edges.append(tuple([frozenset(tail_k), frozenset(head_k_o)]))
-
-                new_tail.update(tail_k)
-                head_k = set(head_k_o)
-                head_k.remove(list_nodes[k])
-                new_head.update(head_k)
-
-            if not self.has_hyperedge(new_tail, new_head):
-                assert new_tail
-                self.add_hyperedge(new_tail, new_head)
-                new_edge_id = self.get_hyperedge_id(new_tail, new_head)
-                updated_edges.add(new_edge_id)
-
-                # horn encoding the resolution process
-                # con = tuple([frozenset(new_tail), frozenset(new_head)])
-                con = f'{self.type}:{new_edge_id}'
-                self.horn_coding.add_inferences(pre_edges, con)
+            for list_nodes in self.role_rule_premise_patterns(e_tail, r):
+                updated_edges.update(self.apply_role_rule(list_nodes, e))
         return updated_edges
 
     def D_Elim_for_e(self, e, avaliable_r):
-        # apply r-Res rule for conjunctD as tail of e
+        # conD-Elim (Op1) with the clause e = not D_1 u ... u not D_n, for the roles in avaliable_r:
+        #   from C_1 u Q r.D_1, C_j u A r.D_j (j >= 2) derive C_1 u ... u C_n u Q r.bot;
+        #   E r.bot = bot is dropped, A r.bot is kept
         updated_edges = set([])
-        e_tail = list(self.get_hyperedge_tail(e))
-        if not {n for n in e_tail if isinstance(n, int)}:
-            # ignore case edge e in not of the form D_1 \sqcap \cdots \sqcap  Dn \sqsubseteq \bot
+        if not self.has_hyperedge_id(e) or not self.is_definer_clause(e):
             return updated_edges
-
+        e_tail = sorted(self.get_hyperedge_tail(e))
         for r in avaliable_r:
-            # apply conjD-Elim for each role r in signature or r is non-forgettable
             for i in range(len(e_tail)):
                 n_i = frozenset(['E', r, e_tail[i]])
                 if self.has_node(n_i):
-                    candidate_edges, list_nodes = [list(self.get_backward_star(n_i))], [n_i]
+                    list_nodes = [n_i]
                     for j in range(len(e_tail)):
                         if j != i:
                             n_j = frozenset(['A', r, e_tail[j]])
-                            if self.has_node(n_j):
-                                candidate_edges.append(list(self.get_backward_star(n_j)))
-                                list_nodes.append(n_j)
-                            else:
+                            if not self.has_node(n_j):
                                 break
+                            list_nodes.append(n_j)
                     else:
-                        updated_edges.update(self.apply_D_rule(list_nodes, candidate_edges))
+                        updated_edges.update(self.apply_role_rule(list_nodes, e))
 
-            candidate_edges_A, list_nodes_A = [], []
-            for j in range(len(e_tail)):
-                n_j = frozenset(['A', r, e_tail[j]])
-                if self.has_node(n_j):
-                    candidate_edges_A.append(list(self.get_backward_star(n_j)))
-                    list_nodes_A.append(n_j)
-                else:
+            list_nodes_A = []
+            for D in e_tail:
+                n_j = frozenset(['A', r, D])
+                if not self.has_node(n_j):
                     break
+                list_nodes_A.append(n_j)
             else:
-                updated_edges.update(self.apply_D_rule(list_nodes_A, candidate_edges_A))
+                all_bot = f"(all <{self.role_name(r)}> owl:Nothing)"
+                updated_edges.update(self.apply_role_rule(list_nodes_A, e, extra_head=(all_bot,)))
 
         return updated_edges
 
     @func_set_timeout(600)
     def r_Res(self, new_edges):
-        # apply r-Res rule to a set of edges
-        updated_edges = set([])
-
-        # only care about edges of the form C\sqsubseteq \bot
-        new_edges = new_edges.intersection(self.get_backward_star(-1))
-
-        for e in new_edges:
-            updated_edges.update(self.r_Res_one_turn(e))
-            updated_edges.update(self.r_Res_one_turn_forall(e))
-        return updated_edges
-
-    def A_res(self, new_edges, type='start'):
-        # apply D-Res rule to a set of edges
-        updated_edges = set([])
-
-        # ignore the case e has literal Qr.D
-        new_edges_filter = {e for e in new_edges if not
-        {n for n in self.get_hyperedge_head(e) if isinstance(n, frozenset)}
-                            }
-
-        for e in new_edges_filter:
-            for n in self.get_hyperedge_tail(e):
-                if isinstance(n, str):
-                    # ignore definers
-                    assert n[0] == 'D'
-                    continue
-
-                for e_b in self.get_backward_star(n):
-                    _, new_edges = self.combine_two_edge_by_A(e_b, e, n)
-                    updated_edges.update(new_edges)
-
-        return updated_edges
-
-    def filterEdges(self, edges):
-        # ignore e has literal Qr.D
-        new_edges = {e for e in edges if not
-        {n for n in self.get_hyperedge_head(e) if isinstance(n, frozenset)}}
-
-        # ignore e without definers in tail
-        new_edges = {e for e in new_edges if {n for n in self.get_hyperedge_tail(e) if isinstance(n, str)}}
-
-        return new_edges
-
-    def A_res_new(self, new_edges, restrictedEdges):
-        # todo
-        new_edges = self.filterEdges(new_edges)
-
-        updated_edges = set([])
-        processed_pairs = set([])
-
-        while new_edges:
-            new_edges_next = set([])
-            for e in new_edges:
-                # apply A-rule for concept names in tail of e
-                e_tail = self.get_hyperedge_tail(e)
-                if not {n for n in self.get_hyperedge_head(e) if isinstance(n, str)}:
-                    # ignore edges do not contain definers
-                    continue
-
-                for n in e_tail:
-                    if isinstance(n, str):
-                        # ignore definers
-                        assert n[0] == 'D'
-                        continue
-
-                    for e_b in set(self.get_backward_star(n)) & restrictedEdges:
-                        if f"{e_b}+{e}" not in processed_pairs:
-                            _, new_edges = self.combine_two_edge_by_A(e_b, e, n)
-                            processed_pairs.add(f"{e_b}+{e}")
-                            new_edges_next.update(new_edges)
-
-                # apply A-rule for concept names in head of e
-                for n in self.get_hyperedge_head(e):
-                    for e_b in self.get_forward_star(n) & restrictedEdges:
-                        if f"{e}+{e_b}" not in processed_pairs:
-                            _, new_edges = self.combine_two_edge_by_A(e, e_b, n)
-                            processed_pairs.add(f"{e}+{e_b}")
-                            new_edges_next.update(new_edges)
-
-            new_edges_next = self.filterEdges(new_edges_next)
-            updated_edges.update(new_edges_next)
-            new_edges = new_edges_next
-
-        return updated_edges
+        """Apply the r-Rule (roles not in the signature) with every clause not D_1 u ... u not Dn
+        (new_edges, the clauses of D_Sigma(O) just added, are among them) until nothing new is
+        derived: conclusions may contain role literals that are premises of further steps.
+        Returns the ids of all derived edges."""
+        all_new = set([])
+        while True:
+            definer_clauses = ({e for e in self.get_backward_star(-1) if self.is_definer_clause(e)}
+                               if self.has_node(-1) else set([]))
+            derived = set([])
+            for e in definer_clauses:
+                derived.update(self.r_Res_one_turn(e))
+            if not derived:
+                break
+            all_new.update(derived)
+            # drop subsumed clauses before the next round (keeps the premise sets small)
+            self.deleteRedundantEdges()
+        return all_new
 
     def resolution(self, new_edges):
-        # restricted to edges in the original ontology and do not contain literal of the form QrA
-        restrictedEdges = frozenset(
-            {e for e in new_edges if not {n for n in self.get_hyperedge_head(e) if isinstance(n, frozenset)}})
+        """Saturation used to compute D_Sigma(O) (paper, Lemma 1): all concept names are
+        eliminated with the A-rule (Davis-Putnam style: all resolvents on A are added, then the
+        clauses with A are removed), and the r-Rule is applied until nothing new is derived.
+        Afterwards every clause not D_1 u ... u not D_n entailed by the clauses is subsumed by a
+        clause of this form in the hypergraph."""
+        names = [n for n in self.get_node_set() if isinstance(n, int) and n > 0]
+        names.sort(key=lambda x: len(self.get_backward_star(x)) * len(self.get_forward_star(x)))
+        for n in names:
+            if self.has_node(n):
+                self.forget_one(n, None, None)
+                self.remove_node(n)
 
-        while new_edges:
-            # first resolution over A
-            new_edges.update(self.A_res_new(new_edges, restrictedEdges))
+        self.deleteRedundantEdges()
 
-            # next apply r-Res
-            new_edges_next = self.r_Res(new_edges)
-
-            # # only care about edges of the form C\sqsubseteq \bot
-            # new_edges = new_edges_next.intersection(self.get_backward_star(-1))
-
-            new_edges = new_edges_next
+        if self.has_node(-1):
+            self.r_Res({e for e in self.get_backward_star(-1) if self.is_definer_clause(e)})
         return
 
     def add_hyperedges_with_horn_encoding(self, new_tail, new_head, pre_edges):
@@ -717,58 +430,6 @@ class subH(Hypergraph_ont):
             return new_edge_id
         else:
             return None
-
-    def D_res_one_conjointD(self, conjointD, conjunct_tail, Q='E'):
-        # conjunctD (frozenset): the part \neg D_1 \sqcup ... D_1 \sqcup \neg D_n in the clause:
-        #
-        #                                 \neg D_1 \sqcup ... D_1 \sqcup \neg D_n \sqcup C;
-        #
-        # conjunct_tail (string): conjunction of all C of the form:
-        #
-        #                               \neg D_1' \sqcup ... \sqcup \neg D_m' \sqcup C,
-        #
-        #                           where {D_1',..., D_m'}\subseteq {D_1,..., D_n'}.
-        updated_edges = set([])
-        e_tail = list(conjointD)
-
-        for r in self.r_appeared & self.sig_r:
-            for i in range(len(e_tail)):
-                n_i = frozenset([Q, r, e_tail[i]])
-                if self.has_node(n_i):
-                    candidate_edges, list_nodes = [list(self.get_backward_star(n_i))], [n_i]
-                    for j in range(len(e_tail)):
-                        if j != i:
-                            n_j = frozenset(['A', r, e_tail[j]])
-                            if self.has_node(n_j):
-                                candidate_edges.append(list(self.get_backward_star(n_j)))
-                                list_nodes.append(n_j)
-                            else:
-                                break
-                    else:
-                        for edges_list in product(*candidate_edges):
-                            if len(edges_list) != len(set(edges_list)):
-                                # we do not allow repeat edges in edge_list
-                                log('repeat edges appear :', edges_list)
-                                continue
-
-                            new_tail, new_head = {f'({Q} <{self.role_name(r)}> {conjunct_tail})'}, set([])
-                            pre_edges = []
-                            for k in range(len(edges_list)):
-                                # record resolution process (the premise set)
-                                tail_k, head_k_o = self.get_hyperedge_tail(edges_list[k]), self.get_hyperedge_head(
-                                    edges_list[k])
-                                pre_edges.append(tuple([frozenset(tail_k), frozenset(head_k_o)]))
-
-                                new_tail.update(tail_k)
-                                head_k = set(head_k_o)
-                                head_k.remove(list_nodes[k])
-                                new_head.update(head_k)
-
-                            new_edge_id = self.add_hyperedges_with_horn_encoding(new_tail, new_head, pre_edges)
-                            if new_edge_id:
-                                updated_edges.add(new_edge_id)
-
-        return updated_edges
 
     def split_nodes(self, e_id, head=None, tail=None):
         # split node in hyperedge e_id to two part:
@@ -804,56 +465,12 @@ class subH(Hypergraph_ont):
         setrest = list(setrest)
         setrest.sort()
         if not setrest:
-            return setDefiners, 'owl:Thing'
+            # the clause is  not D_1 u ... u not D_n  (its disjunction of the rest is bottom)
+            return setDefiners, 'owl:Nothing'
         elif len(setrest) == 1:
             return setDefiners, setrest[0]
         else:
             return setDefiners, f'(or {" ".join(setrest)})'
-
-    def get_conjunct_tail(self, e_id, edges2splitForm):
-        e_setD, set_counjunct = edges2splitForm[e_id][0], {edges2splitForm[e_id][1]}
-        for new_e in edges2splitForm:
-            if new_e != e_id:
-                new_e_setD = edges2splitForm[new_e][0]
-                if new_e_setD.issubset(e_setD):
-                    set_counjunct.add(edges2splitForm[new_e][1])
-
-        set_counjunct = list(set_counjunct)
-        if len(set_counjunct) == 1:
-            return set_counjunct[0]
-        else:
-            return f"(and {' '.join(set_counjunct)})"
-
-    def D_res(self, new_edges, type='all'):
-        # new_edges: id of hyperedges that do not contain positive definers
-        edges2splitForm = {}
-        for e_id in new_edges:
-            edges2splitForm[e_id] = self.split_nodes(e_id)
-
-        # apply D-Res rule exhaustively
-        while new_edges:
-            edges_update = set([])
-            for e_id in new_edges:
-                conjointD = edges2splitForm[e_id][1]
-                edges_update.update(self.D_res_one_conjointD(e_id, conjointD, 'E'))
-                edges_update.update(self.D_res_one_conjointD(e_id, conjointD, 'A'))
-
-            next_new_edges = set([])
-            for new_e_id in edges_update:
-                split_result = self.split_nodes(new_e_id)
-                if type == 'all':
-                    # D-Res
-                    if len(split_result[0]) > 1:
-                        edges2splitForm[new_e_id] = split_result
-                        next_new_edges.add(new_e_id)
-                else:
-                    assert type == 'one'
-                    # D-Prop
-                    if len(split_result[0]) == 1:
-                        edges2splitForm[new_e_id] = split_result
-                        next_new_edges.add(new_e_id)
-            new_edges = next_new_edges
-        return
 
     def get_conjunct_tail_for_one_D(self, D):
         if not self.has_node(D):

@@ -6,3 +6,4 @@ dist/
 .venv/
 protege-plugin/target/
 gmStar.owl
+.pytest_cache/
