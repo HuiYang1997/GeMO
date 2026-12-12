@@ -323,14 +323,16 @@ class traversalH(resolution):
             "deductive_module_clauses": sorted(Pe_deductM),
         }
 
-    def load_signature(self, path_sig):
+    def load_signature(self, path_sig, aliases=None):
         """Read a signature file.
 
         Format of the original prototype: first line = concept names, second line = role
         names, separated by whitespace. Names may be written with or without <...>.
         Names on further lines are classified with the ontology's signature. Names that
         do not occur in the (normalised) ontology cannot influence the result and are
-        ignored; they are returned for reporting."""
+        ignored; they are returned for reporting. aliases maps a name to the name used for
+        it in the clauses (class names renamed by api.escape_clashing_names)."""
+        aliases = aliases or {}
         with open(path_sig, 'r', encoding='utf-8') as f:
             lines = f.read().splitlines()
 
@@ -339,6 +341,7 @@ class traversalH(resolution):
             for name in line.split():
                 if name.startswith('<') and name.endswith('>'):
                     name = name[1:-1]
+                name = aliases.get(name, name)
                 is_c, is_r = name in self.concepts2id, name in self.roles2id
                 if is_c and (i != 1 or not is_r):
                     concepts.add(self.concepts2id[name])

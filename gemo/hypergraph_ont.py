@@ -175,7 +175,8 @@ class Hypergraph_ont(DirectedHypergraph):
             match_role = _ROLE_LITERAL.match(literal)
             if match_role and not _DEFINER.match(literal):
                 if flag_neg:
-                    raise ValueError(f"negative role restriction in clause {line!r}")
+                    raise ValueError(f"negative role restriction in clause {line!r}; class names "
+                                     "of the form 'Er._D1' / 'Ar._D1' clash with the clausifier's role literals")
                 Q, r_name, D = match_role.group(1), match_role.group(2), match_role.group(3)[1:]
                 r = self.get_role_id(r_name)
                 self.roles.add(r)
@@ -217,25 +218,91 @@ class Hypergraph_ont(DirectedHypergraph):
                             self.D_order[d_next] = {n}
         return
 
+    def split_shared_definers(self, clauses):
+        """The paper assumes that every definer D occurs in exactly one literal Q r.D. The
+        clausifier reuses one definer for equal subconcepts (e.g. under a role in the
+        signature and under one that is not), which breaks the selection of cl_Sigma(O).
+        The occurrences of D are grouped by context: the literal Q r.D and the definers of
+        the clause (its parent). The CNF clauses of one occurrence share this context and
+        keep one definer; every further context gets a fresh definer D', and the clauses
+        with not-D are copied for D'. Copies can create new shared definers (their own role
+        literals), so this is repeated; it terminates because the definers are acyclic,
+        which is checked first. clauses: list of [tail, head] (sets), changed in place."""
+        # definer dependency D -> D' (a clause with not-D has a literal Q r.D')
+        succ = {}
+        for t, h in clauses:
+            for d in t:
+                if isinstance(d, str):
+                    succ.setdefault(d, set()).update(self.get_concept(n) for n in h if isinstance(n, frozenset))
+        state = {}
+        for root in sorted(succ):
+            if root in state:
+                continue
+            state[root] = 1
+            stack = [(root, iter(sorted(succ.get(root, ()))))]
+            while stack:
+                d, it = stack[-1]
+                nxt = next(it, None)
+                if nxt is None:
+                    state[d] = 2
+                    stack.pop()
+                elif state.get(nxt) == 1:
+                    raise ValueError("cyclic definers in cl(O): class names such as '_D1' or 'Er._D1' "
+                                     "clash with the definers of the clausifier")
+                elif nxt not in state:
+                    state[nxt] = 1
+                    stack.append((nxt, iter(sorted(succ.get(nxt, ())))))
+
+        numbers = [int(n[1:]) for t, h in clauses for n in t if isinstance(n, str)]
+        numbers += [int(self.get_concept(n)[1:]) for t, h in clauses for n in h if isinstance(n, frozenset)]
+        next_id = max(numbers, default=0) + 1
+        while True:
+            groups = {}
+            for i, (tail, head) in enumerate(clauses):
+                parents = frozenset(n for n in tail if isinstance(n, str))
+                for n in head:
+                    if isinstance(n, frozenset):
+                        groups.setdefault(self.get_concept(n), {}).setdefault((n, parents), []).append(i)
+            shared = {D: g for D, g in groups.items() if len(g) > 1}
+            if not shared:
+                return clauses
+            for D in sorted(shared, key=lambda d: int(d[1:])):
+                definitions = [(set(t), set(h)) for t, h in clauses if D in t]
+                keys = sorted(shared[D], key=lambda k: (sorted(map(str, k[0])), sorted(k[1])))
+                for literal, parents in keys[1:]:
+                    D_new = f"D{next_id}"
+                    next_id += 1
+                    _, r = self.get_role_and_definer(literal)
+                    Q = 'E' if 'E' in literal else 'A'
+                    for i in shared[D][(literal, parents)]:
+                        clauses[i][1] = (clauses[i][1] - {literal}) | {frozenset([Q, r, D_new])}
+                    for t, h in definitions:
+                        clauses.append([(t - {D}) | {D_new}, set(h)])
+
     def load(self, file):
         # creat the hypergraph of ontology from clauses
+        clauses = []
         with open(file, 'r') as f:
-            data = f.readlines()
-            for line in data:
+            for line in f:
                 parsed = self.load_one_line(line)
                 if parsed is None:
                     continue
                 tail, head = parsed
                 if not tail & head:
                     # ignore tautology
-                    self.add_hyperedge(tail, head)
-                    self.update_D_order(tail, head)
-                    # record the literals Qr.D only for clauses that are kept, otherwise
-                    # D2QrD refers to nodes that do not exist in the hypergraph
-                    for n in head:
-                        if isinstance(n, frozenset):
-                            D = self.get_concept(n)
-                            self.D2QrD.setdefault(D, set()).add(n)
+                    clauses.append([set(tail), set(head)])
+
+        for tail, head in self.split_shared_definers(clauses):
+            if self.has_hyperedge(tail, head):
+                continue
+            self.add_hyperedge(tail, head)
+            self.update_D_order(tail, head)
+            # record the literals Qr.D only for clauses that are kept, otherwise
+            # D2QrD refers to nodes that do not exist in the hypergraph
+            for n in head:
+                if isinstance(n, frozenset):
+                    D = self.get_concept(n)
+                    self.D2QrD.setdefault(D, set()).add(n)
 
         # compute the transitive closure
         self.D_order = unfold(self.D_order)

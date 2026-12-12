@@ -76,10 +76,31 @@ class subH(Hypergraph_ont):
             return None
         return (tail or {0}), (head or {-1})
 
+    def find_subsumer(self, tail, head):
+        """Id of an edge whose clause subsumes tail -> head (subset of literals, modulo the
+        neutral 0 in tails and -1 in heads), or None."""
+        tail = set(tail) - {0}
+        head = set(head) - {-1}
+        cands = set()
+        for n in tail:
+            if self.has_node(n):
+                cands.update(self.get_forward_star(n))
+        for n in head:
+            if self.has_node(n):
+                cands.update(self.get_backward_star(n))
+        if self.has_node(0):
+            cands.update(self.get_forward_star(0))  # clauses with an empty tail
+        for e in cands:
+            if set(self.get_hyperedge_tail(e)) - {0} <= tail and set(self.get_hyperedge_head(e)) - {-1} <= head:
+                return e
+        return None
+
     def add_derived_clause(self, tail, head, pre_edges):
         """Add the conclusion tail -> head of an inference with premises pre_edges (Horn atoms)
         and record the inference. Returns the new edge id, or None if the conclusion is a
-        tautology or already present."""
+        tautology, already present, or subsumed by a clause of the hypergraph (forward
+        subsumption: the subsuming clause stays and is used instead, which keeps the
+        saturation complete)."""
         clause = self.canon_clause(tail, head)
         if clause is None:
             return None
@@ -91,6 +112,8 @@ class subH(Hypergraph_ont):
             # saturation loops terminate
             return None
         self.derived_clauses.add(key)
+        if self.find_subsumer(tail, head) is not None:
+            return None
         self.add_hyperedge(tail, head)
         new_id = self.get_hyperedge_id(tail, head)
         self.horn_coding.add_inferences(pre_edges, f"{self.type}:{new_id}")
@@ -290,6 +313,10 @@ class subH(Hypergraph_ont):
                         continue
                     key = (new_tail, new_head)
                     if key not in nxt:
+                        if self.find_subsumer(new_tail, new_head) is not None:
+                            # adding premises only adds literals: every conclusion built
+                            # from this partial one is subsumed by the same clause
+                            continue
                         nxt[key] = premises + (e_k,)
             partial = nxt
             if not partial:

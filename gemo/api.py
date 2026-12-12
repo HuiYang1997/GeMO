@@ -5,6 +5,7 @@
     print(result.gm_star)          # OWL functional syntax of gm*_Sigma(O)
 """
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -40,6 +41,37 @@ def normalise(ontology_path, clauses_path, timeout=None):
         raise RuntimeError(f"normalisation produced no output for {ontology_path}")
 
 
+TOOLS_JAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jars", "gemo-tools.jar")
+_ESCAPED = re.compile(r"<urn:gemo:escaped:[0-9]+>")
+
+
+def escape_clashing_names(ontology_path, workspace, timeout=None):
+    """Ont2clauses prints class names, its definers (_D1) and its role literals (Er._D1) in one
+    text format, so classes whose IRI looks like one of these (e.g. the relative IRI _D1) would
+    be read as definers. Such classes are renamed to urn:gemo:escaped:N in a copy of the
+    ontology. Returns (path of the ontology to use, {escaped IRI: original IRI})."""
+    out = os.path.join(workspace, "escaped.owl")
+    run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "escape",
+              os.path.abspath(ontology_path), out], timeout=timeout)
+    if not os.path.exists(out + ".map"):
+        return ontology_path, {}
+    mapping = {}
+    with open(out + ".map", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                escaped, original = line.rstrip("\n").split("\t", 1)
+                mapping[escaped] = original
+    LOGGER.warning("renamed %d class name(s) that clash with the clausifier's definers: %s",
+                   len(mapping), ", ".join(sorted(mapping.values())))
+    return out, mapping
+
+
+def _unescape(text, mapping):
+    if text is None or not mapping:
+        return text
+    return _ESCAPED.sub(lambda m: "<" + mapping.get(m.group(0)[1:-1], m.group(0)[1:-1]) + ">", text)
+
+
 def compute_general_module(ontology_path, signature_path, *, deductive_module=True, general_module=False,
                            timeout=None, workspace=None, keep_workspace=False):
     """Run GeMo end to end and return a GeMoResult with the result ontologies as text."""
@@ -58,13 +90,19 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
     result = GeMoResult(status="error")
     try:
         deadline = None if not timeout else start + timeout
+        ontology, escaped = escape_clashing_names(ontology_path, workspace, timeout=timeout)
         clauses = os.path.join(workspace, "clauses.txt")
-        normalise(ontology_path, clauses, timeout=timeout)
+        normalise(ontology, clauses, timeout=timeout)
 
-        h = traversalH(clauses)
+        try:
+            h = _with_deadline(lambda: traversalH(clauses), deadline)
+        except GeMoTimeout as e:
+            result.status, result.message = "timeout", str(e)
+            return result
         h.workspace = os.path.join(workspace, "hypergraph")
         h.deadline = deadline
-        result.ignored_signature_names = h.load_signature(signature_path)
+        aliases = {original: esc for esc, original in escaped.items()}
+        result.ignored_signature_names = h.load_signature(signature_path, aliases)
 
         p_star = os.path.join(workspace, "gmStar.owl")
         p_gm = os.path.join(workspace, "gm.owl") if general_module else None
@@ -75,11 +113,11 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
             return result
 
         result.stats = stats
-        result.gm_star = _read(p_star)
-        result.gm = _read(p_gm) if p_gm else None
+        result.gm_star = _unescape(_read(p_star), escaped)
+        result.gm = _unescape(_read(p_gm), escaped) if p_gm else None
         if deductive_module:
-            result.deductive_module = deductive_module_axioms(
-                h, stats["deductive_module_clauses"], ontology_path, workspace)
+            result.deductive_module = _unescape(deductive_module_axioms(
+                h, stats["deductive_module_clauses"], ontology, workspace), escaped)
         result.status = "ok"
         return result
     except Exception as e:  # reported to the caller in the result
