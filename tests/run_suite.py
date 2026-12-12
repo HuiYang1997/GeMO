@@ -1,22 +1,26 @@
 """Semantic regression suite for GeMo.
 
-    python tests/run_suite.py CASE_DIR [--jobs 8] [--timeout 120] [--dm] [--out RESULTS.jsonl]
-    python tests/run_suite.py --generate N --seed S [--short-names] ...
+    python tests/run_suite.py CASE_DIR [--jobs 8] [--timeout 120] [--dm] [--gm] [--out RESULTS.jsonl]
+    python tests/run_suite.py --generate N --seed S [--short-names | --hard] ...
 
-For every CASE.owl / CASE.sig pair, runs `python -m gemo` and checks the results with the
-HermiT/LETHE oracle tests/oracle/GeMoOracle.java (compiled on first use):
+For every CASE.owl / CASE.sig pair in CASE_DIR (not in its subdirectories, which may hold
+imported ontologies), runs `python -m gemo` and checks the results with the HermiT/LETHE
+oracle tests/oracle/GeMoOracle.java (compiled on first use):
   * gm*  : O |= gm* (sound) and gm* |= every sampled Sigma-entailment of O and LETHE's UI;
-  * dm   : dm subset of O, and the same entailment checks.
+  * gm   : with --gm, the same checks for gm (--general-module);
+  * dm   : with --dm, dm subset of O (its logical axioms, and also all of its axioms, exactly,
+           declarations and annotation axioms included), and the same entailment checks.
 A case fails if GeMo crashes/times out or the oracle reports unsound / lost entailments.
 GeMo is always run from this checkout (whatever the caller's working directory); the
 directory of the gemo package that was run is printed and stored in every --out record.
 (The LETHE uniform interpolant bundled in Ont2clauses.jar is sometimes incomplete itself,
 so 'missing' is reported but only 'unsound' and 'sampled_missing' are counted as failures
-unless --strict is given.)
+unless --strict is given. A LETHE check that did not complete -- ui_status ui_timeout,
+ui_error:* or ui_has_fresh_names -- is counted as "LETHE inconclusive" in the totals; with
+--strict such a case is not a pass: its status is "INCONCLUSIVE ...".)
 """
 import argparse
 import concurrent.futures as cf
-import glob
 import json
 import os
 import shutil
@@ -56,11 +60,21 @@ def oracle(classes, ont, res, sig, subset=False):
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=600)
     except subprocess.TimeoutExpired:
         return {"oracle_error": "timeout"}
-    last = p.stdout.decode("utf-8", "replace").strip().splitlines()
-    for line in reversed(last):
-        if line.startswith("{"):
-            return json.loads(line)
-    return {"oracle_error": "no output (result not parsable by OWL API?)"}
+    # the oracle prints its report as one line of pure ASCII JSON; split only at LF (not at
+    # the other line boundaries of str.splitlines, such as U+2028, which may occur in output
+    # of other code) and take the last line that is a well-formed report
+    lines = p.stdout.decode("utf-8", "replace").split("\n")
+    for line in reversed(lines):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError as e:
+            return {"oracle_error": f"malformed report ({e}): {line[:300]}"}
+        if isinstance(rec, dict) and "unsound" in rec:
+            return rec
+    return {"oracle_error": f"no output (exit {p.returncode}; result not parsable by OWL API?)"}
 
 
 def gemo_process():
@@ -84,10 +98,13 @@ def run_case(owl, args, classes):
     work = tempfile.mkdtemp(prefix=f"gemo-suite-{name}-")
     gm = os.path.join(work, "gmStar.owl")
     dm = os.path.join(work, "dm.owl")
+    gm_plain = os.path.join(work, "gm.owl")
     summ = os.path.join(work, "summary.json")
     cmd = [sys.executable, "-m", "gemo", owl, sig, "-o", gm, "--summary", summ, "--timeout", str(args.timeout)]
     if args.dm:
         cmd += ["--deductive-module", dm]
+    if args.gm:
+        cmd += ["--general-module", gm_plain]
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=args.timeout + 300,
                            **gemo_process())
@@ -97,17 +114,25 @@ def run_case(owl, args, classes):
         return {"case": name, "status": "hard-timeout", "work": work}
     rec = {"case": name, "exit": code, "gemo": args.gemo_path}
     if os.path.exists(summ):
-        rec["summary"] = json.load(open(summ))
+        try:
+            with open(summ, encoding="utf-8") as f:
+                rec["summary"] = json.load(f)
+        except ValueError as e:  # a malformed summary is recorded, it does not abort the suite
+            rec["summary"] = {"unreadable": str(e)}
     if code != 0 or not os.path.exists(gm):
         rec["status"] = "timeout" if code == 3 else "crash"
         rec["stderr"] = err
         rec["work"] = work  # kept for inspection
         return rec
     rec["gm_star"] = oracle(classes, owl, gm, sig)
+    if args.gm:
+        rec["gm"] = oracle(classes, owl, gm_plain, sig) if os.path.exists(gm_plain) else \
+            {"oracle_error": "gm not written"}
     if args.dm:
-        rec["dm"] = oracle(classes, owl, dm, sig, subset=True)
-    bad = []
-    for k in ("gm_star", "dm"):
+        rec["dm"] = oracle(classes, owl, dm, sig, subset=True) if os.path.exists(dm) else \
+            {"oracle_error": "dm not written"}
+    bad, inconclusive = [], []
+    for k in ("gm_star", "gm", "dm"):
         r = rec.get(k)
         if r is None:
             continue
@@ -118,16 +143,45 @@ def run_case(owl, args, classes):
             bad.append(f"{k}:unsound")
         if r["sampled_missing"]:
             bad.append(f"{k}:sampled_missing")
-        if r.get("not_in_O"):
-            bad.append(f"{k}:not_in_O")
+        if k == "dm":
+            if r.get("not_in_O") != 0:
+                bad.append(f"{k}:not_in_O")
+            if r.get("not_in_O_all_axioms") != 0:
+                bad.append(f"{k}:not_in_O_all_axioms")
         if args.strict and r["missing"]:
             bad.append(f"{k}:lethe_missing")
-    rec["status"] = "FAIL " + ",".join(bad) if bad else "ok"
-    if not bad:
+        if lethe_inconclusive(r):
+            inconclusive.append(f"{k}:{r['ui_status']}")
+    if inconclusive:
+        rec["lethe_inconclusive"] = inconclusive
+    if bad:
+        rec["status"] = "FAIL " + ",".join(bad)
+    elif args.strict and inconclusive:
+        rec["status"] = "INCONCLUSIVE " + ",".join(inconclusive)
+    else:
+        rec["status"] = "ok"
+    if rec["status"] == "ok":
         shutil.rmtree(work, ignore_errors=True)
     else:
         rec["work"] = work
     return rec
+
+
+def lethe_inconclusive(r):
+    """True if the oracle's LETHE check did not complete (no uniform interpolant, or one with
+    fresh names), so that its 'missing' count of 0 certifies nothing. The inconsistent cases
+    are decided without LETHE."""
+    return r.get("ui_status") not in ("ok", "inconsistent_O", "inconsistent_result")
+
+
+def case_files(case_dir):
+    """The CASE.owl files of case_dir that have a CASE.sig, in natural order, and the others.
+    The directory is listed directly (its name is never used as a glob pattern)."""
+    with os.scandir(case_dir) as it:
+        owls = [e.path for e in it if e.name.endswith(".owl") and e.is_file()]
+    owls.sort(key=lambda p: (len(p), p))
+    unpaired = [o for o in owls if not os.path.isfile(os.path.splitext(o)[0] + ".sig")]
+    return [o for o in owls if o not in unpaired], unpaired
 
 
 def main():
@@ -136,14 +190,17 @@ def main():
     ap.add_argument("--generate", type=int)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--short-names", action="store_true")
+    ap.add_argument("--hard", action="store_true", help="generate hard inputs (gen_random.py --hard)")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--dm", action="store_true")
+    ap.add_argument("--gm", action="store_true", help="also request and check gm (--general-module)")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--out")
     args = ap.parse_args()
 
-    case_dir = os.path.abspath(args.cases) if args.cases else None
+    # resolved through the filesystem: "link/../x" is x next to the link's target
+    case_dir = os.path.realpath(args.cases) if args.cases else None
     generated_dir = None
     args.gemo_path = loaded_gemo()
     if os.path.realpath(args.gemo_path) != os.path.realpath(os.path.join(ROOT, "gemo")):
@@ -155,15 +212,14 @@ def main():
         gen = [sys.executable, os.path.join(HERE, "gen_random.py"), case_dir, str(args.generate), str(args.seed)]
         if args.short_names:
             gen.append("--short-names")
+        if args.hard:
+            gen.append("--hard")
         subprocess.run(gen, check=True)
     if not case_dir or not os.path.isdir(case_dir):
         sys.exit(f"run_suite: no such case directory: {case_dir}")
-    owls = sorted(glob.glob(os.path.join(case_dir, "*.owl")),
-                  key=lambda p: (len(p), p))
-    unpaired = [o for o in owls if not os.path.exists(os.path.splitext(o)[0] + ".sig")]
+    owls, unpaired = case_files(case_dir)
     if unpaired:
         print("run_suite: ignoring .owl files without a .sig: " + " ".join(unpaired), file=sys.stderr)
-    owls = [o for o in owls if o not in unpaired]
     if not owls:
         sys.exit(f"run_suite: no CASE.owl/CASE.sig pairs in {case_dir}")
     classes = compile_oracle()
@@ -178,7 +234,9 @@ def main():
     for r in results:
         key = r["status"].split(" ")[0]
         counts[key] = counts.get(key, 0) + 1
-    print(f"cases: {len(results)}  " + "  ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+    inconclusive = sum(1 for r in results if r.get("lethe_inconclusive"))
+    print(f"cases: {len(results)}  " + "  ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+          + f"  (LETHE inconclusive: {inconclusive})")
     if args.out:
         with open(args.out, "w") as f:
             for r in results:
