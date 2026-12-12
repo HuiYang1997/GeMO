@@ -1,4 +1,5 @@
 import copy
+import hashlib
 
 from halp.directed_hypergraph import DirectedHypergraph
 from queue import Queue
@@ -630,6 +631,50 @@ class Hypergraph_ont(DirectedHypergraph):
 
         return trans_back(f"(implies {left_C} {right_C})")
 
+    def node_expr(self, n):
+        # the concept of a node of a hyperedge, as written in 'gmStar' form (definers replaced
+        # by C_D), as an id of self.D2CD.exprs
+        E = self.D2CD.exprs
+        if n == 0:
+            return E.TOP
+        if n == -1:
+            return E.BOT
+        if isinstance(n, int):
+            return E.name(f'<{self.id2concept[n]}>')
+        if isinstance(n, frozenset):
+            D, r = self.get_role_and_definer(n)
+            return E.quant('some' if 'E' in n else 'all', self.role_name(r), self.D2CD.expr[D])
+        if n in self.D2CD.expr and _INTERNAL_DEFINER.match(n):
+            return self.D2CD.expr[n]
+        if n[0] in "(<" or n.startswith('owl:'):
+            return E.parse(n)
+        return E.name(f"<{n}>")
+
+    def output_key(self, e_id):
+        """Key of the axiom written for the hyperedge e_id in 'gmStar' form: (conjunction of
+        the tail, disjunction of the head) as expression ids. Hyperedges with equal keys are
+        written as the same axiom (up to the order and nesting of operands), e.g. clauses of two
+        definers with equal C_D."""
+        E = self.D2CD.exprs
+        return (E.conj([self.node_expr(n) for n in self.get_hyperedge_tail(e_id)]),
+                E.disj([self.node_expr(n) for n in self.get_hyperedge_head(e_id)]))
+
+    def output_edges(self, edges=None):
+        """The hyperedges (default: all) that make up the ontology written by
+        hypergraph2ont(..., 'gmStar'), in writing order: of the hyperedges that become the same
+        axiom once the definers are replaced by C_D, only the shortest one (the first one if
+        several are equally short). Only the output is de-duplicated: the hyperedges and their
+        provenance for dm are kept."""
+        if edges is None:
+            edges = self.get_hyperedge_id_set()
+        best = {}
+        for e_id in sorted(edges, key=_edge_order):
+            key = self.output_key(e_id)
+            length = self.getedgelength(e_id)
+            if key not in best or length < best[key][0]:
+                best[key] = (length, e_id)
+        return sorted((e_id for _, e_id in best.values()), key=_edge_order)
+
     def hypergraph2ont(self, path_ont=None, type='idForm'):
         if not path_ont:
             path_ont = self.workspace_path("current_ont.owl")
@@ -643,7 +688,11 @@ class Hypergraph_ont(DirectedHypergraph):
                     "Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\n"
                     "Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\n"
                     "\nOntology(\n")
-            for e_id in sorted(self.get_hyperedge_id_set(), key=_edge_order):
+            if type == 'gmStar':
+                edges = self.output_edges()
+            else:
+                edges = sorted(self.get_hyperedge_id_set(), key=_edge_order)
+            for e_id in edges:
                 axiom_e = self.edges2axiom(e_id, type)
                 if type == 'idForm':
                     self.axiom2e_id[canonical_axiom(axiom_e)] = e_id
@@ -810,9 +859,9 @@ class Hypergraph_ont(DirectedHypergraph):
         return len_dm, sumLenEdge, max_length
 
     def getLength(self, edges=None):
-        # return the number of edges and the sum of length of each edges
-        if not edges:
-            edges = self.get_hyperedge_id_set()
+        # number of axioms, their total length and the maximal length of an axiom of the
+        # ontology written by hypergraph2ont(..., 'gmStar') for the edges (default: all)
+        edges = self.output_edges(edges or None)
 
         sumLenEdge = 0
         max_length = 0
@@ -838,53 +887,240 @@ def rendered_length(text):
     return names + len(_CONSTANT.findall(_IRI.sub(" ", text)))
 
 
+class ExprTable:
+    """Hash-consed concept expressions in the lisp-like syntax of render_concept: a DAG in which
+    equal subexpressions are stored once, identified by an int id. Nodes: ('top',), ('bot',),
+    ('name', '<IRI>'), ('not', c), ('some' | 'all', role IRI, c) and ('and' | 'or', frozenset of
+    ids). Conjunctions and disjunctions are flattened, owl:Thing / owl:Nothing are dropped from
+    them or absorb them, and duplicates are removed, so that equal ids mean equal expressions up
+    to the order of operands (and to these simplifications). The length (paper, Section 2) of a
+    node is computed when it is created; its string only when it is rendered (text). Children
+    are created before their parents, so nothing here recurses on the depth of an expression."""
+
+    def __init__(self):
+        self.ids = {}
+        self.nodes = []
+        self.length = []
+        # stable (run-independent) sort key, used to make choices deterministic without
+        # rendering: ids depend on creation order, which depends on set iteration order
+        self.digest = []
+        self._text = {}
+        self._parsed = {}
+        self.TOP = self._intern(('top',))
+        self.BOT = self._intern(('bot',))
+
+    def _intern(self, node):
+        i = self.ids.get(node)
+        if i is not None:
+            return i
+        kind = node[0]
+        if kind in ('top', 'bot', 'name'):
+            length, key = 1, "\x00".join(node)
+        elif kind == 'not':
+            length, key = self.length[node[1]], "not\x00" + self.digest[node[1]]
+        elif kind in ('some', 'all'):
+            length, key = 1 + self.length[node[2]], f"{kind}\x00{node[1]}\x00{self.digest[node[2]]}"
+        else:
+            length = sum(self.length[c] for c in node[1])
+            key = kind + "\x00" + "\x00".join(sorted(self.digest[c] for c in node[1]))
+        i = len(self.nodes)
+        self.ids[node] = i
+        self.nodes.append(node)
+        self.length.append(length)
+        self.digest.append(hashlib.sha1(key.encode('utf-8')).hexdigest())
+        return i
+
+    def name(self, iri_text):
+        # iri_text: '<IRI>'
+        return self._intern(('name', iri_text))
+
+    def neg(self, c):
+        return self._intern(('not', c))
+
+    def quant(self, q, role, c):
+        # q: 'some' / 'all', role: IRI without brackets
+        return self._intern((q, role, c))
+
+    def _junction(self, kind, cs):
+        unit, zero = (self.TOP, self.BOT) if kind == 'and' else (self.BOT, self.TOP)
+        items = set()
+        for c in cs:
+            node = self.nodes[c]
+            if node[0] == kind:
+                items.update(node[1])
+            elif c == zero:
+                return zero
+            elif c != unit:
+                items.add(c)
+        if not items:
+            return unit
+        if len(items) == 1:
+            return next(iter(items))
+        return self._intern((kind, frozenset(items)))
+
+    def conj(self, cs):
+        return self._junction('and', cs)
+
+    def disj(self, cs):
+        return self._junction('or', cs)
+
+    def parse(self, text):
+        """Id of a concept written in the lisp-like syntax (e.g. by render_concept, D-Prop or
+        conD-Elim). Iterative."""
+        i = self._parsed.get(text)
+        if i is not None:
+            return i
+        tokens = _tokenize(text)
+        stack, result, pos = [], None, 0
+        while pos < len(tokens):
+            tok = tokens[pos]
+            pos += 1
+            if tok == "(":
+                stack.append((tokens[pos], []))
+                pos += 1
+                continue
+            if tok == ")":
+                kw, args = stack.pop()
+                if kw == 'not':
+                    val = self.neg(args[0])
+                elif kw in ('some', 'all'):
+                    val = self.quant(kw, args[0], args[1])
+                elif kw == 'and':
+                    val = self.conj(args)
+                elif kw == 'or':
+                    val = self.disj(args)
+                else:
+                    raise ValueError(f"cannot parse concept {text!r}")
+            elif stack and stack[-1][0] in ('some', 'all') and not stack[-1][1]:
+                val = tok[1:-1] if tok.startswith("<") else tok  # the role
+            elif tok == "owl:Thing":
+                val = self.TOP
+            elif tok == "owl:Nothing":
+                val = self.BOT
+            else:
+                val = self.name(tok)
+            if stack:
+                stack[-1][1].append(val)
+            else:
+                result = val
+        if result is None or stack:
+            raise ValueError(f"cannot parse concept {text!r}")
+        self._parsed[text] = result
+        return result
+
+    def _children(self, node):
+        kind = node[0]
+        if kind == 'not':
+            return (node[1],)
+        if kind in ('some', 'all'):
+            return (node[2],)
+        if kind in ('and', 'or'):
+            return tuple(node[1])
+        return ()
+
+    def text(self, i):
+        """The string of node i (operands sorted); only the nodes below i are rendered, each
+        once. Iterative."""
+        t = self._text.get(i)
+        if t is not None:
+            return t
+        stack = [i]
+        while stack:
+            j = stack[-1]
+            if j in self._text:
+                stack.pop()
+                continue
+            node = self.nodes[j]
+            missing = [c for c in self._children(node) if c not in self._text]
+            if missing:
+                stack.extend(missing)
+                continue
+            stack.pop()
+            kind = node[0]
+            if kind == 'top':
+                t = "owl:Thing"
+            elif kind == 'bot':
+                t = "owl:Nothing"
+            elif kind == 'name':
+                t = node[1]
+            elif kind == 'not':
+                t = f"(not {self._text[node[1]]})"
+            elif kind in ('some', 'all'):
+                t = f"({kind} <{node[1]}> {self._text[node[2]]})"
+            else:
+                t = f"({kind} {' '.join(sorted(self._text[c] for c in node[1]))})"
+            self._text[j] = t
+            self._parsed.setdefault(t, j)
+        return self._text[i]
+
+    def factor(self, clauses):
+        """Id of an expression equivalent to the conjunction of the clauses (each an iterable
+        of literal ids, read as a disjunction). Clauses that are supersets of others are dropped
+        (absorption), and a literal L shared by several clauses is factored out of them:
+        (L u E_1) n ... n (L u E_k) = L u (E_1 n ... n E_k), the other clauses staying outside;
+        this is repeated inside E_1 n ... n E_k and for the remaining clauses. The literal that
+        saves most length is chosen first (ties broken by the stable digest), so a large
+        restriction copied by the CNF into several clauses of a definer is written once, even if
+        the definer has other, unrelated clauses."""
+        cls = sorted(set(frozenset(c) for c in clauses), key=len)
+        if not cls:
+            return self.TOP
+        if not cls[0]:
+            return self.BOT
+        minimal = []
+        for c in cls:
+            if not any(m <= c for m in minimal):
+                minimal.append(c)
+        return self._factor(minimal, 0)
+
+    def _factor(self, cls, depth):
+        # cls: non-empty clauses, none a subset of another (so neither are the residuals of
+        # the clauses containing a literal, which are factored by the recursive call)
+        parts = []
+        while cls:
+            best = None
+            if len(cls) > 1 and depth < 200:
+                count = {}
+                for c in cls:
+                    for lit in c:
+                        count[lit] = count.get(lit, 0) + 1
+                cands = [lit for lit, k in count.items() if k > 1]
+                if cands:
+                    best = max(cands, key=lambda lit: ((count[lit] - 1) * self.length[lit], self.digest[lit]))
+            if best is None:
+                parts.extend(self.disj(c) for c in cls)
+                break
+            group = [c - {best} for c in cls if best in c]
+            cls = [c for c in cls if best not in c]
+            parts.append(self.disj([best, self._factor(group, depth + 1)]))
+        return self.conj(parts)
+
+
 class LazyCD(dict):
     """Map definer D -> (C_D, |C_D|) whose strings are rendered on first access.
     unfold_D stores, for every definer, its conjuncts (one per clause with not-D) as tuples of
-    rendered literals and (quantifier, role, child definer) triples. Disjuncts shared by all
-    conjuncts are factored out: (C u E_1) n ... n (C u E_n) is written C u (E_1 n ... n E_n), and
-    as C alone if some E_i is empty, so a child restriction that the clausifier copies into many
-    CNF clauses of its parent is written once. |C_D| is the length of this rendering, computed
-    without rendering. The stored data never changes afterwards, so copies may share it."""
+    rendered literals and (quantifier, role, child definer) triples (kept in self.conjuncts).
+    C_D is built as a hash-consed expression (self.exprs, self.expr[D]) from the expressions of
+    the child definers, with the clauses factored by ExprTable.factor, so that a child
+    restriction that the clausifier copies into several CNF clauses is written once; |C_D| is
+    the length of that expression, computed without rendering. The stored data never changes
+    afterwards, so copies may share it."""
 
     def __init__(self):
         super().__init__()
         self.conjuncts = {}
         self.lengths = {}
-
-    @staticmethod
-    def factor(conjuncts):
-        """('nothing'|'thing', None), ('and', [frozenset of parts]) or
-        ('or', (common parts, [frozenset of remaining parts]))."""
-        if any(not parts for parts in conjuncts):
-            return 'nothing', None
-        if not conjuncts:
-            return 'thing', None
-        sets = list(dict.fromkeys(frozenset(parts) for parts in conjuncts))
-        common = frozenset.intersection(*sets) if len(sets) > 1 else frozenset()
-        if not common:
-            return 'and', sets
-        rests = [x - common for x in sets]
-        if any(not x for x in rests):
-            # one clause is the common part alone: it implies all the others
-            return 'or', (common, [])
-        return 'or', (common, rests)
+        self.expr = {}
+        self.exprs = ExprTable()
 
     def define(self, D, conjuncts):
+        # the child definers are defined before D (unfold_D processes them child first)
         self.conjuncts[D] = conjuncts
-
-        def plen(p):
-            return 1 if isinstance(p, str) else self.lengths[p[2]] + 1
-
-        kind, data = self.factor(conjuncts)
-        if kind in ('nothing', 'thing'):
-            length = 1
-        elif kind == 'and':
-            length = sum(plen(p) for x in data for p in x)
-        else:
-            common, rests = data
-            length = sum(plen(p) for p in common) + sum(plen(p) for x in rests for p in x)
-        self.lengths[D] = length
+        E = self.exprs
+        clauses = [[E.parse(p) if isinstance(p, str) else E.quant(p[0], p[1], self.expr[p[2]])
+                    for p in parts] for parts in conjuncts]
+        self.expr[D] = E.factor(clauses)
+        self.lengths[D] = E.length[self.expr[D]]
 
     def __contains__(self, D):
         return D in self.lengths or dict.__contains__(self, D)
@@ -893,23 +1129,8 @@ class LazyCD(dict):
         if not dict.__contains__(self, D):
             if D not in self.lengths:
                 raise KeyError(D)
-            # render the definers below D first (child first, without recursion)
-            order, stack, seen = [], [(D, False)], set()
-            while stack:
-                d, done = stack.pop()
-                if done:
-                    order.append(d)
-                    continue
-                if d in seen or dict.__contains__(self, d):
-                    continue
-                seen.add(d)
-                stack.append((d, True))
-                for parts in self.conjuncts[d]:
-                    for p in parts:
-                        if not isinstance(p, str):
-                            stack.append((p[2], False))
-            for d in order:
-                dict.__setitem__(self, d, (self._render(d), self.lengths[d]))
+            # renders only the subexpressions occurring in the factored C_D
+            dict.__setitem__(self, D, (self.exprs.text(self.expr[D]), self.lengths[D]))
         return dict.__getitem__(self, D)
 
     def get(self, D, default=None):
@@ -917,28 +1138,3 @@ class LazyCD(dict):
 
     def __deepcopy__(self, memo):
         return self
-
-    def _render(self, D):
-        # the children of D are already rendered (see __getitem__)
-        def lit(p):
-            return p if isinstance(p, str) else f"({p[0]} <{p[1]}> {dict.__getitem__(self, p[2])[0]})"
-
-        def disj(parts):
-            items = sorted(lit(p) for p in parts)
-            return items[0] if len(items) == 1 else f"(or {' '.join(items)})"
-
-        def conj(strs):
-            strs = sorted(set(strs))
-            return strs[0] if len(strs) == 1 else f"(and {' '.join(strs)})"
-
-        kind, data = self.factor(self.conjuncts[D])
-        if kind == 'nothing':
-            return "owl:Nothing"
-        if kind == 'thing':
-            return "owl:Thing"
-        if kind == 'and':
-            return conj(disj(x) for x in data)
-        common, rests = data
-        if not rests:
-            return disj(common)
-        return f"(or {' '.join(sorted(lit(p) for p in common) + [conj(disj(x) for x in rests)])})"
