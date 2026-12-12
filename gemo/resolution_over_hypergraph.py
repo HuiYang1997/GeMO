@@ -1,7 +1,7 @@
 import time
 import os
-from src.resolution import subH
-from src.Hypergraph_ont import Hypergraph_ont
+from .resolution import subH
+from .hypergraph_ont import Hypergraph_ont
 from func_timeout import func_set_timeout
 
 

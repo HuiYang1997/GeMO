@@ -1,10 +1,10 @@
 # from halp.directed_hypergraph import DirectedHypergraph
 import copy
 
-from src.Hypergraph_ont import Hypergraph_ont
+from .hypergraph_ont import Hypergraph_ont
 from itertools import product
 from func_timeout import func_set_timeout
-from src.horn_encoding import horn_encoding
+from .horn_encoding import horn_encoding
 
 
 def replace(l1, l2, A):

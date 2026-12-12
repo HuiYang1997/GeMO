@@ -3,7 +3,7 @@ import copy
 from halp.directed_hypergraph import DirectedHypergraph
 from queue import Queue
 from itertools import product
-from src.tools import unfold, trans_back
+from .tools import unfold, trans_back
 import os
 
 

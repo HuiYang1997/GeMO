@@ -1,10 +1,10 @@
 import copy
 
-from src.resolution_over_hypergraph_no_preprocessing import resolution
+from .resolution_over_hypergraph import resolution
 from queue import Queue
-from src.resolution import subH
+from .resolution import subH
 from func_timeout import FunctionTimedOut
-from src.horn_encoding import horn_encoding
+from .horn_encoding import horn_encoding
 import os
 import time
 from sys import argv
