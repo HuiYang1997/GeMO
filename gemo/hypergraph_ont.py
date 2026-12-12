@@ -667,13 +667,19 @@ class Hypergraph_ont(DirectedHypergraph):
         provenance for dm are kept."""
         if edges is None:
             edges = self.get_hyperedge_id_set()
+        E = self.D2CD.exprs
         best = {}
         for e_id in sorted(edges, key=_edge_order):
             key = self.output_key(e_id)
+            if E.is_tautology(*key):
+                # e.g. X SubClassOf X, from a clause not D u X with D replaced by C_D = X u ...
+                continue
             length = self.getedgelength(e_id)
             if key not in best or length < best[key][0]:
                 best[key] = (length, e_id)
-        return sorted((e_id for _, e_id in best.values()), key=_edge_order)
+        # write in an order independent of hyperedge creation (which follows set iteration)
+        return [e_id for key, (_, e_id) in
+                sorted(best.items(), key=lambda kv: (E.digest[kv[0][0]], E.digest[kv[0][1]]))]
 
     def hypergraph2ont(self, path_ont=None, type='idForm'):
         if not path_ont:
@@ -960,6 +966,26 @@ class ExprTable:
 
     def conj(self, cs):
         return self._junction('and', cs)
+
+    def operands(self, c, kind):
+        node = self.nodes[c]
+        return node[1] if node[0] == kind else frozenset((c,))
+
+    def is_tautology(self, lhs, rhs):
+        """True if lhs SubClassOf rhs is valid for a simple syntactic reason: lhs is bottom, rhs
+        is top, a conjunct of lhs is a disjunct of rhs, or lhs (rhs) contains a concept and its
+        complement as conjuncts (disjuncts)."""
+        if lhs == self.BOT or rhs == self.TOP:
+            return True
+        conjuncts, disjuncts = self.operands(lhs, 'and'), self.operands(rhs, 'or')
+        if conjuncts & disjuncts:
+            return True
+        for ops in (conjuncts, disjuncts):
+            for c in ops:
+                node = self.nodes[c]
+                if node[0] == 'not' and node[1] in ops:
+                    return True
+        return False
 
     def disj(self, cs):
         return self._junction('or', cs)

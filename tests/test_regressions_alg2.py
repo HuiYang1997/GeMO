@@ -162,3 +162,33 @@ def test_equal_axioms_after_substitution_are_written_once():
         assert sorted(axioms(text), key=repr) == expected
         assert result.stats[key]["clauses"] == 2
         assert result.stats[key]["length"] == 6
+
+
+def test_syntactic_tautologies_are_not_written():
+    # not D u X with D replaced by C_D = X n ... gave X SubClassOf X (and C_D SubClassOf S) in gm
+    c = _nested(2, ":X", "ObjectIntersectionOf(:S ObjectUnionOf(ObjectIntersectionOf(:P :Q) "
+                         "ObjectSomeValuesFrom(:r {})))")
+    result = run(f"SubClassOf(:A ObjectSomeValuesFrom(:r {c}))",
+                 "http://e/A http://e/S http://e/P http://e/Q http://e/X\nhttp://e/r\n",
+                 general_module=True)
+    for text in (result.gm, result.gm_star):
+        assert not re.search(r"^SubClassOf\((\S+) \1\)$", text, re.M)
+        assert not re.search(r"<http://e/S>\) <http://e/S>\)", text)
+    assert result.stats["gm"]["clauses"] == 5
+
+
+def test_output_order_does_not_depend_on_hash_seed():
+    import subprocess
+    import sys
+    code = ("import sys; sys.path.insert(0, 'tests'); from test_regressions_alg2 import run, _nested\n"
+            "c = _nested(3, ':X', 'ObjectIntersectionOf(:S ObjectUnionOf(ObjectIntersectionOf(:P :Q) "
+            "ObjectSomeValuesFrom(:r {})))')\n"
+            "r = run(f'SubClassOf(:A ObjectSomeValuesFrom(:r {c}))\\nSubClassOf(:A :B)\\nSubClassOf(:B :C)', "
+            "'http://e/A http://e/B http://e/C http://e/S http://e/P http://e/Q http://e/X\\nhttp://e/r\\n', "
+            "general_module=True)\n"
+            "sys.stdout.write(r.gm + r.gm_star)\n")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    outs = {subprocess.run([sys.executable, "-c", code], cwd=root, check=True, stdout=subprocess.PIPE,
+                           env=dict(os.environ, PYTHONHASHSEED=str(seed))).stdout
+            for seed in (1, 2, 3)}
+    assert len(outs) == 1
