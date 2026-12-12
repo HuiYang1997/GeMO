@@ -1,0 +1,60 @@
+# GeMo plugin for Protégé
+
+A Protégé Desktop 5.x plugin that runs GeMo on the active ontology. You choose a signature Σ in
+Protégé, and the plugin shows three results:
+
+- the general module **gm\***;
+- the deductive module **dm** (optional);
+- the general module **gm** before the optimisations (optional).
+
+Each result can be opened as a new ontology or saved to a file.
+
+The plugin is a thin front end. It exports the ontology, writes the signature file and calls the
+end-to-end program `python -m gemo` (see the main [README](../README.md)). The computation itself
+is done by the Python package.
+
+## Requirements
+
+- Protégé Desktop 5.5 or 5.6 (Java 11 or later).
+- Python 3.8 or later, with GeMo's dependencies installed:
+  ```bash
+  pip install /path/to/GeMo     # or: pip install -r /path/to/GeMo/requirements.txt
+  ```
+- Java on the `PATH` of the Python process, which runs the bundled jars.
+
+## Build and install
+
+```bash
+cd protege-plugin
+mvn package                      # add -o to build offline from ~/.m2
+cp target/gemo-protege-plugin-1.0.0.jar /path/to/Protege/plugins/
+```
+
+Restart Protégé after copying the jar.
+
+## Use
+
+1. Open the view with **Window ▸ Views ▸ Ontology views ▸ GeMo General Module**, or with
+   **Tools ▸ GeMo: compute general module...**.
+2. Build Σ:
+   - in the class hierarchy, select classes, then click *Add selected class* or *Add class +
+     subclasses*;
+   - select object properties, then click *Add selected property*;
+   - or type names and click *Add names*.
+3. Under *Options*:
+   - **Python**: the interpreter. A path, or a command such as `conda run -n gemo python`.
+   - **GeMo home**: a GeMo checkout, used when GeMo is not installed with pip.
+   - **Time limit**: in seconds; 0 means no limit.
+   - Tick **deductive module (dm)** and/or **unoptimised general module (gm)** to compute those too.
+4. Click **Compute general module**. The *Log* tab shows GeMo's output, and **Cancel** stops the run. When the run
+   ends, the *gm\**, *dm* and *gm* tabs show the results.
+
+The plugin sends GeMo the logical axioms of the imports closure, without annotations. GeMo
+supports ALC: axioms outside ALC are ignored by its normaliser.
+
+## Tests
+
+```bash
+mvn -o test                                         # unit tests
+GEMO_E2E_PYTHON=/path/to/python mvn -o test         # also runs the real GeMo on Example 8 of the paper
+```

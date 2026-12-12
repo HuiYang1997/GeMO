@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<?eclipse version="3.0"?>
+
+<plugin>
+
+    <!-- Window > Views > Ontology views > GeMo General Module -->
+    <extension id="GemoViewComponent" point="org.protege.editor.core.application.ViewComponent">
+        <label value="GeMo General Module"/>
+        <class value="org.gemo.protege.GemoViewComponent"/>
+        <headerColor value="@org.protege.ontologycolor"/>
+        <category value="@org.protege.ontologycategory"/>
+    </extension>
+
+    <!-- Tools > GeMo: compute general module... opens the same view in a new window -->
+    <extension id="GemoMenuAction" point="org.protege.editor.core.application.EditorKitMenuAction">
+        <name value="GeMo: compute general module..."/>
+        <class value="org.gemo.protege.GemoMenuAction"/>
+        <path value="org.protege.editor.core.application.menu.ToolsMenu/SlotM-Z"/>
+        <editorKitId value="OWLEditorKit"/>
+    </extension>
+
+</plugin>
