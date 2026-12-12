@@ -412,9 +412,16 @@ class traversalH(resolution):
             for name in re.split(r"[ \t\f\v]+", line):
                 if not name:
                     continue
-                if name.startswith('<') and name.endswith('>'):
+                bracketed = name.startswith('<') and name.endswith('>')
+                if bracketed:
                     name = name[1:-1]
-                is_c = i != 1 and (name in classes or name in _CONSTANTS)
+                # names of the ontology first: <owl:Thing> is an IRI like any other, distinct
+                # from owl:Thing (http://www.w3.org/2002/07/owl#Thing); only the built-in IRIs
+                # and the unbracketed shorthands owl:Thing / owl:Nothing (if the ontology has
+                # no class or role with that IRI) are the constants
+                constant = name in _CONSTANTS or (not bracketed and name in _SHORTHANDS and name not in classes
+                                                  and (i == 0 or name not in roles))
+                is_c = i != 1 and (name in classes or constant)
                 is_r = i == 1 or (i > 1 and not is_c)
                 if is_c:
                     c_id = self.concepts2id.get(aliases.get(('C', name), name))
@@ -433,7 +440,8 @@ class traversalH(resolution):
 
 
 # owl:Thing / owl:Nothing: always part of the signature
-_CONSTANTS = (OWL_THING, OWL_NOTHING, "owl:Thing", "owl:Nothing")
+_CONSTANTS = (OWL_THING, OWL_NOTHING)
+_SHORTHANDS = ("owl:Thing", "owl:Nothing")
 
 
 class GeMoTimeout(Exception):

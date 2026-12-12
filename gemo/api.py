@@ -25,6 +25,9 @@ class GeMoResult:
     stats: dict = field(default_factory=dict)
     ignored_signature_names: List[str] = field(default_factory=list)
     input_documents: List[str] = field(default_factory=list)  # local files read (imports closure)
+    # True once input_documents is known to list every local file of the input (the run read
+    # the imports closure and could locate each of its documents)
+    input_documents_complete: bool = False
     message: str = ""
     time_seconds: float = 0.0
     workspace: Optional[str] = None           # directory of the intermediate files, if kept
@@ -62,6 +65,7 @@ class Snapshot:
     classes: set                               # class IRIs of O (original names)
     roles: set                                 # object property IRIs of O (original names)
     documents: list                            # local files of the imports closure
+    documents_complete: bool                   # every document of the closure is located
 
     def internal_names(self):
         """(class names, role names) of the snapshot, i.e. the names the clauses may use."""
@@ -73,16 +77,17 @@ class Snapshot:
         return c, r
 
 
-def take_snapshot(ontology_path, signature_path, workspace, timeout=None):
+def take_snapshot(ontology_path, signature_path, workspace, timeout=None, check=False):
     """Read the ontology (and its imports) once: GemoTools snapshot writes a flattened copy in
     which the classes and roles that the clause format cannot represent (names that look like
     the clausifier's definers _D1 or role literals Er._D1, names with ', ' or line breaks, ...)
     are renamed to fresh IRIs, the typed signature of O and the documents of its imports
-    closure."""
-    out = os.path.join(workspace, "snapshot")
+    closure. check (needed for the deductive module): also read the snapshot back and record the
+    logical axioms that it does not reproduce exactly (inexact.txt)."""
+    out = snapshot_dir(workspace)
     run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "snapshot",
-              ontology_path, signature_path, out], timeout=timeout)
-    aliases, classes, roles, documents = {}, set(), set(), []
+              ontology_path, signature_path, out] + (["check"] if check else []), timeout=timeout)
+    aliases, classes, roles = {}, set(), set()
     with open(os.path.join(out, "snapshot.map"), encoding="utf-8") as f:
         for line in f:
             if line.strip():
@@ -93,13 +98,42 @@ def take_snapshot(ontology_path, signature_path, workspace, timeout=None):
             if line.strip():
                 kind, name = line.rstrip("\n").split("\t")
                 (classes if kind == 'C' else roles).add(_unhex(name))
-    with open(os.path.join(out, "documents.txt"), encoding="utf-8") as f:
-        documents = [_unhex(line.strip()) for line in f if line.strip()]
+    documents, complete = read_documents(workspace)
     if aliases:
         LOGGER.warning("renamed %d name(s) that the clause format cannot represent: %s",
                        len(aliases), ", ".join(sorted(repr(o) for _, o in aliases.values())))
+    kinds = []
+    if check:
+        with open(os.path.join(out, "inexact.txt"), encoding="utf-8") as f:
+            kinds = [line.split("\t", 1)[0] for line in f if line.strip()]
+    if kinds:
+        LOGGER.warning("OWL functional syntax does not reproduce %d logical axiom(s) of the input exactly "
+                       "(%d lost); the deductive module cannot contain them", kinds.count("I"), kinds.count("L"))
     return Snapshot(os.path.join(out, "snapshot.owl"), os.path.join(out, "snapshot.map"),
-                    aliases, classes, roles, documents)
+                    aliases, classes, roles, documents, complete)
+
+
+def snapshot_dir(workspace):
+    return os.path.join(workspace, "snapshot")
+
+
+def read_documents(workspace):
+    """(local files of the imports closure, whether that list is complete) as written by GemoTools
+    snapshot as soon as it has read the input; ([], False) if it has not got that far."""
+    documents, complete = [], True
+    try:
+        with open(os.path.join(snapshot_dir(workspace), "documents.txt"), encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    kind, value = line.rstrip("\n").split("\t")
+                    if kind == "F":
+                        documents.append(_unhex(value))
+                    else:   # a document that may be a local file, at an unknown path
+                        complete = False
+                        LOGGER.warning("cannot locate the document %s of the imports closure", _unhex(value))
+    except FileNotFoundError:
+        return [], False
+    return documents, complete
 
 
 _IRI_TOKEN = re.compile(r"<([^<>]*)>")
@@ -158,8 +192,10 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
             workspace = os.path.realpath(workspace)
             os.makedirs(workspace, exist_ok=True)
             run_dir = tempfile.mkdtemp(prefix="run-", dir=workspace)
-        snapshot = take_snapshot(ontology_path, signature_path, run_dir, timeout=remaining(deadline))
+        snapshot = take_snapshot(ontology_path, signature_path, run_dir, timeout=remaining(deadline),
+                                 check=deductive_module)
         result.input_documents = sorted(set(snapshot.documents) | {ontology_path})
+        result.input_documents_complete = snapshot.documents_complete
         clauses = os.path.join(run_dir, "clauses.txt")
         normalise(snapshot.path, clauses, timeout=remaining(deadline))
 
@@ -200,6 +236,12 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         # no Java process of this run may outlive it (time-out, SIGTERM, error)
         children.terminate()
         ChildProcesses.set_current(previous)
+        if run_dir and not result.input_documents:
+            # stopped before the snapshot was read: the documents, if the snapshot got that far
+            documents, complete = read_documents(run_dir)
+            if documents:
+                result.input_documents = sorted(set(documents) | {ontology_path})
+                result.input_documents_complete = complete
         result.time_seconds = time.time() - start
         if run_dir and not keep_workspace:
             shutil.rmtree(run_dir, ignore_errors=True)

@@ -52,7 +52,8 @@ gemo examples/test.owl examples/sig_test -o -
 ```
 
 Options: `--general-module FILE` (gm), `--timeout SECONDS` (one limit for the whole run,
-including every Java call), `--keep-workspace DIR` (keep the intermediate files, in a new
+including every Java call and writing the results: a destination that cannot take them in time,
+e.g. a named pipe without a reader, makes the run a time-out), `--keep-workspace DIR` (keep the intermediate files, in a new
 subdirectory `run-*` of DIR; by default every run uses a private temporary directory that is
 removed at the end), `-v` (algorithm trace on stderr). Exit code: 0 ok, 3 time-out, 1 error,
 2 usage error.
@@ -67,12 +68,26 @@ a name on line 1 is used only as a concept name (class of the ontology), a name 
 as a role name (object property of the ontology). Names on further lines are classified with
 the ontology's signature (a class if there is one with that IRI, else an object property).
 Names that are not names of the ontology of the required type are ignored (a warning lists
-them).
+them). `http://www.w3.org/2002/07/owl#Thing` and `...#Nothing` (also written `owl:Thing`,
+`owl:Nothing` without brackets, unless the ontology has a name with that IRI) are always part of
+the signature; `<owl:Thing>` is an IRI like any other.
 
 **Outputs**: `-` as `-o`, `--deductive-module`, `--general-module` or `--summary` means
-standard output (UTF-8; at most one of them). No output may be one of the input files,
-including the documents of the ontology's imports closure (checked by file identity, so hard
-and symbolic links count as well). A summary that cannot be written makes the exit code 1.
+standard output (UTF-8; at most one of them; an empty destination is a usage error). No output
+may be one of the input files, including the documents of the ontology's imports closure
+(checked by file identity, so hard and symbolic links count as well, and so does a standard
+output redirected to a file), and no two outputs may be the same file (`-` and `/dev/stdout`
+included; terminals and `/dev/null` may take several). Each destination is checked again once it
+is opened, before anything is written to it. If the documents of the imports closure are not
+all known (the run stopped before the input was read, or an imported document could not be
+located), an existing regular file is not overwritten: the summary (and the results) then go
+only to new files or the standard output. A summary that cannot be written makes the exit code
+1.
+
+**dm** consists of axioms of the imports closure exactly as the OWL API reads them, with their
+annotations (anonymous individuals shared between axioms stay shared), plus the declaration
+axioms of O for its entities; GeMo checks that OWL functional syntax reproduces every axiom it
+copies.
 
 ### Python API
 

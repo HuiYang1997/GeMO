@@ -6,32 +6,48 @@ functional syntax (default: ./gmStar.owl, '-' for standard output).
 The signature file has the format of the original prototype: first line concept names, second
 line role names (full IRIs, separated by spaces). Names on further lines are classified with the
 ontology's signature (concept name if the ontology has such a class, else role name).
+
+--timeout covers the whole run, including writing the results: a destination that cannot take
+them in time (e.g. a named pipe without a reader) makes the run a time-out (exit code 3).
 """
 import argparse
+import errno
+import io
 import json
 import logging
 import os
 import signal
+import stat
 import sys
+import time
 
 from . import __version__
 from .api import compute_general_module
 
 
+def _destination(value):
+    if value == "":
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="gemo", description=__doc__.split("\n\n")[1],
+                                epilog=__doc__.split("\n\n")[3],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("ontology", help="input ontology (OWL functional syntax, RDF/XML, ...; ALC part is used)")
     p.add_argument("signature", help="signature file (line 1: concept names, line 2: role names)")
-    p.add_argument("-o", "--output", default="gmStar.owl",
+    p.add_argument("-o", "--output", default="gmStar.owl", type=_destination,
                    help="where to write gm* (default: gmStar.owl; '-' = standard output)")
-    p.add_argument("--deductive-module", metavar="FILE",
+    p.add_argument("--deductive-module", metavar="FILE", type=_destination,
                    help="also compute the deductive module dm (a subset of the ontology) and write it here ('-' = standard output)")
-    p.add_argument("--general-module", metavar="FILE",
+    p.add_argument("--general-module", metavar="FILE", type=_destination,
                    help="also write gm, the general module before the optimisations Op1/Op2 (Theorem 4) ('-' = standard output)")
-    p.add_argument("--summary", metavar="FILE", help="write a JSON summary (status, sizes, time) here ('-' = standard output)")
-    p.add_argument("--timeout", type=float, default=None, help="overall time limit in seconds")
-    p.add_argument("--keep-workspace", metavar="DIR",
+    p.add_argument("--summary", metavar="FILE", type=_destination,
+                   help="write a JSON summary (status, sizes, time) here ('-' = standard output)")
+    p.add_argument("--timeout", type=float, default=None,
+                   help="overall time limit in seconds (computation and writing the results)")
+    p.add_argument("--keep-workspace", metavar="DIR", type=_destination,
                    help="keep the intermediate files, in a new subdirectory run-* of DIR")
     p.add_argument("-v", "--verbose", action="store_true", help="print the trace of the algorithm to stderr")
     p.add_argument("--version", action="version", version=f"GeMo {__version__}")
@@ -41,33 +57,64 @@ def build_parser():
 STDOUT = "-"   # the destination '-' (any of the four outputs) is the standard output
 
 
-def _identity(path):
-    """What a destination or input path refers to: the file (device and inode, so that hard and
-    symbolic links to one file are equal) if it exists, else the resolved path."""
+class _Refused(Exception):
+    """A destination that must not be written (nothing was written to it)."""
+
+
+class _WriteTimeout(Exception):
+    """The time limit was reached while writing a destination."""
+
+
+def _stdout_fd():
+    """The descriptor of the standard output, or None (a replaced sys.stdout without one)."""
     try:
-        st = os.stat(path)
-        return ("file", st.st_dev, st.st_ino)
+        return sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+
+
+def _key(st):
+    """Identity of an open or existing file (hard and symbolic links to one file are equal), and
+    whether several outputs may go to it (character devices: a terminal, /dev/null)."""
+    return ("file", st.st_dev, st.st_ino), stat.S_ISCHR(st.st_mode)
+
+
+def _identity(path):
+    """(identity, shareable) of a destination or input path: the file it refers to if it exists
+    (for '-': the file open as standard output, so '-' and /dev/stdout are one destination, and
+    '-' redirected to an input file is that file), else the resolved path."""
+    if path == STDOUT:
+        fd = _stdout_fd()
+        try:
+            return _key(os.fstat(fd)) if fd is not None else (("stdout",), False)
+        except OSError:
+            return ("stdout",), False
+    try:
+        return _key(os.stat(path))
     except OSError:
-        return ("path", os.path.realpath(path))
+        return ("path", os.path.realpath(path)), False
 
 
 def _destinations(args):
     return [(name, d) for name, d in (("output", args.output), ("--deductive-module", args.deductive_module),
-                                      ("--general-module", args.general_module), ("--summary", args.summary)) if d]
+                                      ("--general-module", args.general_module), ("--summary", args.summary))
+            if d is not None]
 
 
 def _input_conflict(args, inputs):
     """The destinations (option name, path) that are one of the input files."""
-    protected = {_identity(p) for p in inputs}
-    return [(name, d) for name, d in _destinations(args) if d != STDOUT and _identity(d) in protected]
+    protected = {_identity(p)[0] for p in inputs}
+    return [(name, d) for name, d in _destinations(args) if _identity(d)[0] in protected]
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    started = time.monotonic()
+    deadline = None if not args.timeout else started + args.timeout
     dests = [d for _, d in _destinations(args)]
-    files = [_identity(d) for d in dests if d != STDOUT]
-    if len(files) != len(set(files)) or dests.count(STDOUT) > 1:
+    ids = [key for key, shareable in map(_identity, dests) if not shareable]
+    if len(ids) != len(set(ids)) or dests.count(STDOUT) > 1:
         parser.error("output, --deductive-module, --general-module and --summary must be different destinations")
     conflict = _input_conflict(args, [args.ontology, args.signature])
     if conflict:
@@ -76,23 +123,27 @@ def main(argv=None):
                         format="%(message)s")
     # on SIGTERM (e.g. cancellation by the Protege plugin) exit through the normal clean-up,
     # which stops the Java processes of the run and removes the temporary workspace
+    from .hypergraph_ont import sigterm_exit
     try:
-        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+        signal.signal(signal.SIGTERM, sigterm_exit)
     except (ValueError, OSError, AttributeError):  # not in the main thread / not supported
         pass
+    inputs = [args.ontology, args.signature]
 
     try:
         result = compute_general_module(
             args.ontology, args.signature,
-            deductive_module=bool(args.deductive_module),
-            general_module=bool(args.general_module),
+            deductive_module=args.deductive_module is not None,
+            general_module=args.general_module is not None,
             timeout=args.timeout,
             workspace=args.keep_workspace,
-            keep_workspace=bool(args.keep_workspace))
+            keep_workspace=args.keep_workspace is not None)
     except FileNotFoundError as e:
         print(f"gemo: file not found: {e}", file=sys.stderr)
-        if args.summary:
-            _write_summary(args.summary, {"status": "error", "message": f"file not found: {e}"})
+        if args.summary is not None:
+            # the documents of the input are not known: an existing file is not overwritten
+            _write_summary(args.summary, {"status": "error", "message": f"file not found: {e}"},
+                           inputs, exclusive=True, deadline=deadline)
         return 1
 
     if result.workspace:
@@ -101,31 +152,37 @@ def main(argv=None):
         print("gemo: warning: signature names that are not names of the ontology (line 1: concept names, "
               "line 2: role names) were ignored: " + " ".join(result.ignored_signature_names), file=sys.stderr)
 
-    # the documents of the imports closure are known only now: never overwrite one of them
-    conflict = _input_conflict(args, [args.ontology, args.signature] + list(result.input_documents))
+    # the documents of the imports closure are known only now: never overwrite one of them. If
+    # the list is incomplete (the run stopped before the input was read, or a document could
+    # not be located), only new files, non-regular files and the standard output are written.
+    inputs = inputs + list(result.input_documents)
+    exclusive = not result.input_documents_complete
+    conflict = _input_conflict(args, inputs)
     if conflict:
         result.status = "error"
         result.message = "an output destination is a document of the input (nothing written): " + \
             " ".join(f"{n} {d}" for n, d in conflict)
         print(f"gemo: error: {result.message}", file=sys.stderr)
-        if args.summary and ("--summary", args.summary) not in conflict:
-            _write_summary(args.summary, result.summary())
+        if args.summary is not None and ("--summary", args.summary) not in conflict:
+            _write_summary(args.summary, result.summary(), inputs, exclusive, deadline)
         return 1
 
-    ok = True
+    written = []
     if result.status == "ok":
+        outputs = [("output", args.output, result.gm_star)]
+        if args.deductive_module is not None:
+            outputs.append(("--deductive-module", args.deductive_module, result.deductive_module))
+        if args.general_module is not None:
+            outputs.append(("--general-module", args.general_module, result.gm))
         try:
-            _write(args.output, result.gm_star)
-            if args.deductive_module:
-                _write(args.deductive_module, result.deductive_module)
-            if args.general_module:
-                _write(args.general_module, result.gm)
-        except (OSError, ValueError) as e:
-            result.status, result.message = "error", f"cannot write result: {e}"
-            print(f"gemo: error: {result.message}", file=sys.stderr)
-            if args.summary:
-                _write_summary(args.summary, result.summary())
-            return 1
+            written = _publish(outputs, inputs, exclusive, deadline)
+        except (_Refused, _WriteTimeout, OSError, ValueError) as e:
+            result.status = "timeout" if isinstance(e, _WriteTimeout) else "error"
+            result.message = f"cannot write result: {e}"
+            print(f"gemo: {result.status}: {result.message}", file=sys.stderr)
+            if args.summary is not None:
+                _write_summary(args.summary, result.summary(), inputs, exclusive, deadline)
+            return 3 if result.status == "timeout" else 1
         gs = result.stats.get("gm_star", {})
         print(f"gemo: gm* written to {args.output if args.output != STDOUT else 'standard output'} "
               f"({gs.get('clauses')} axioms, length {gs.get('length')}) in {result.time_seconds:.2f}s",
@@ -133,40 +190,176 @@ def main(argv=None):
     else:
         print(f"gemo: {result.status}: {result.message}", file=sys.stderr)
 
-    if args.summary:
+    ok = True
+    if args.summary is not None:
         summary = result.summary()
         if result.status == "ok":
             summary["outputs"] = {"gm_star": args.output, "deductive_module": args.deductive_module,
                                   "general_module": args.general_module}
-        ok = _write_summary(args.summary, summary)
+        # the summary must not replace one of the results just written either
+        ok = _write_summary(args.summary, summary, inputs, exclusive, deadline, written)
 
     if not ok:
         return 1
     return {"ok": 0, "timeout": 3}.get(result.status, 1)
 
 
-def _write_summary(path, summary):
+def _write_summary(path, summary, inputs, exclusive, deadline, written=()):
     """Write the JSON summary; False (and a message) if it cannot be written."""
     try:
-        _write(path, json.dumps(summary, indent=2) + "\n")
+        _publish([("--summary", path, json.dumps(summary, indent=2) + "\n")], inputs, exclusive, deadline, written)
         return True
-    except (OSError, ValueError) as e:
+    except (_Refused, _WriteTimeout, OSError, ValueError) as e:
         print(f"gemo: error: cannot write summary: {e}", file=sys.stderr)
         return False
 
 
-def _write(path, text):
-    """Write text, UTF-8 encoded, to the file path or, for '-', to the standard output."""
-    data = text.encode("utf-8")
-    if path == STDOUT:
-        out = getattr(sys.stdout, "buffer", None)
-        if out is None:   # a replaced sys.stdout without a byte stream
-            sys.stdout.write(text)
+def _publish(items, inputs, exclusive, deadline, written=()):
+    """Write the texts of items [(option, destination, text)], UTF-8 encoded, as one step.
+
+    Every destination is first opened without truncating it and the open file is checked (so
+    that a destination replaced after the checks of main, e.g. by a symbolic link to an input,
+    is still refused): it must not be one of the input files, one of the files written, nor
+    (exclusive) an existing regular file. Only then are the files truncated and written.
+    deadline (time.monotonic()): opening a named pipe and writing to a pipe, terminal or socket
+    stop when it is reached (_WriteTimeout). Returns the identities of the files written."""
+    protected = {_identity(p)[0] for p in inputs} | set(written)
+    opened = []   # [option, destination, fd, own, created, regular, key, text]
+    try:
+        for name, dest, text in items:
+            fd, own, created = _open(dest, exclusive, deadline)
+            opened.append([name, dest, fd, own, created, False, None, text])
+            if fd < 0:   # a replaced sys.stdout without a descriptor
+                continue
+            st = os.fstat(fd)
+            key, shareable = _key(st)
+            regular = stat.S_ISREG(st.st_mode)
+            opened[-1][5:7] = [regular, None if shareable else key]
+            if key in protected:
+                raise _Refused(f"{name} {dest} is one of the input files or another output")
+            if exclusive and regular and not created and own:
+                raise _Refused(f"{name} {dest} exists, and not every document of the input is known "
+                               "(the run stopped before the input was read, or an imported document "
+                               "could not be located): it is not overwritten")
+            if not shareable:
+                protected.add(key)
+    except BaseException:
+        for name, dest, fd, own, created, regular, key, text in opened:
+            if created:
+                _remove_created(dest, fd)
+            if own:
+                os.close(fd)
+        raise
+    keys = []
+    try:
+        for name, dest, fd, own, created, regular, key, text in opened:
+            if own and regular:
+                os.ftruncate(fd, 0)
+            try:
+                _write_all(fd, text.encode("utf-8") if fd >= 0 else text, regular, deadline)
+            except _WriteTimeout:
+                raise _WriteTimeout(f"time limit reached while writing {name} {dest}")
+            except BaseException:
+                if not own:
+                    _silence_stdout(fd)
+                raise
+            if key is not None:
+                keys.append(key)
+    finally:
+        for name, dest, fd, own, created, regular, key, text in opened:
+            if own:
+                os.close(fd)
+    return keys
+
+
+def _open(dest, exclusive, deadline):
+    """(descriptor, own, created) of a destination, opened for writing without truncation; -1
+    for a replaced sys.stdout without a descriptor. A named pipe without a reader is waited for
+    until the deadline."""
+    if dest == STDOUT:
+        fd = _stdout_fd()
+        try:
             sys.stdout.flush()
-            return
+        except (OSError, ValueError):
+            if fd is not None:
+                _silence_stdout(fd)
+            raise
+        return (fd if fd is not None else -1), False, False
+    flags = os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+    if deadline is not None:
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    while True:
+        try:
+            try:
+                return os.open(dest, flags | os.O_CREAT | os.O_EXCL, 0o666), True, True
+            except FileExistsError:   # (or a symbolic link, possibly dangling)
+                return os.open(dest, flags | os.O_CREAT, 0o666), True, False
+        except OSError as e:
+            if e.errno != errno.ENXIO or deadline is None:   # ENXIO: a named pipe without a reader
+                raise
+            if time.monotonic() >= deadline:
+                raise _WriteTimeout(f"time limit reached while waiting for a reader of {dest}")
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
+def _remove_created(path, fd):
+    """Remove the file created for an output that is then not written, if path still names it."""
+    try:
+        if _key(os.stat(path))[0] == _key(os.fstat(fd))[0]:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _write_all(fd, data, regular, deadline):
+    """Write all of data to the descriptor (os.write may write less, or nothing if the descriptor
+    is non-blocking and full). For a non-regular file with a deadline, wait (poll) until it can
+    take data and write at most PIPE_BUF bytes at a time, so that no write blocks past it."""
+    if fd < 0:   # a replaced sys.stdout without a descriptor
+        sys.stdout.write(data)
         sys.stdout.flush()
-        out.write(data)
-        out.flush()
-    else:
-        with open(path, "wb") as f:
-            f.write(data)
+        return
+    import select
+    poll = select.poll() if hasattr(select, "poll") and not regular else None
+    if poll is not None:
+        poll.register(fd, select.POLLOUT)
+    wait = poll is not None and deadline is not None
+    view, done = memoryview(data), 0
+    chunk = getattr(select, "PIPE_BUF", 512) if wait and not _non_blocking(fd) else 1 << 20
+    while done < len(view):
+        if wait:
+            left = deadline - time.monotonic()
+            if not poll.poll(max(0, int(left * 1000))):
+                if left <= 0:
+                    raise _WriteTimeout()
+                continue
+        try:
+            n = os.write(fd, view[done:done + chunk])
+        except BlockingIOError:
+            n = 0
+        if n is None or n == 0:
+            if poll is None:
+                time.sleep(0.01)
+            elif not wait:
+                poll.poll()
+            continue
+        done += n
+
+
+def _non_blocking(fd):
+    try:
+        import fcntl
+        return bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK)
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+def _silence_stdout(fd):
+    """After a failed write to the standard output: point it to the null device, so that the
+    interpreter's final flush cannot fail again (and change the exit status to 120)."""
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, fd)
+        os.close(null)
+    except OSError:
+        pass

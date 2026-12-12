@@ -164,15 +164,17 @@ def deductive_module_axioms(h, traced_clauses, snapshot, workspace, deadline=Non
         # should not happen; keep the result sound by reporting it
         raise RuntimeError("deductive module: could not map clauses to axioms of O: " + "; ".join(unmatched[:5]))
 
-    # Java writes dm from the axiom objects, undoing the renamings of the snapshot on the OWL
-    # objects (literals and annotations stay exactly as in O)
+    # Java writes dm from the axiom objects of one reading of the snapshot, undoing the renamings
+    # of the snapshot on the OWL objects (literals, annotations and anonymous individuals stay
+    # exactly as in O), with the declaration axioms of O for its entities
     indices = os.path.join(workspace, "dm_axioms.txt")
     out = os.path.join(workspace, "dm.owl")
     with open(indices, "w", encoding="utf-8") as f:
         f.write("".join(f"{i}\n" for i in sorted(chosen)))
     run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "write-module",
-              split_dir, indices, snapshot.map_path, out], timeout=remaining(deadline))
-    with open(out, encoding="utf-8") as f:
+              snapshot.path, split_dir, indices, snapshot.map_path, out], timeout=remaining(deadline))
+    # newline="": literals may contain CR and CRLF, which must reach the output unchanged
+    with open(out, encoding="utf-8", newline="") as f:
         text = f.read()
     with open(out + ".count", encoding="utf-8") as f:
         count = int(f.read().strip())
