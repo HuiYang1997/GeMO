@@ -45,6 +45,10 @@ class resolution(Hypergraph_ont):
         # Horn atoms of this role get their own namespace: edge ids restart at e1 for every role
         self.sub_H = subH(horn_encod, f'pre[{r}]')
         assert self.sub_H.horn_coding.answer_literals
+        # role literals of every definer in cl(O): clauses whose definers can never form a
+        # conflict of D_Sigma(O) are not derived (subH.unusable_definers)
+        self.sub_H.definer_literals = {
+            D: {('E' if 'E' in q else 'A', self.get_role(q)) for q in QrDs} for D, QrDs in self.D2QrD.items()}
 
         # find all definers that under role restriction "Q r."
         Definers_r = self.Definers_follow_r(r)

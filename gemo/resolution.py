@@ -29,6 +29,9 @@ class subH(Hypergraph_ont):
 
         self.type = type
         self.derived_clauses = set([])
+        # role-isolation sub-hypergraphs pre[r] only: definer -> set of (Q, role) of its role
+        # literals Q role.D in cl(O) (see unusable_definers); None = no pruning
+        self.definer_literals = None
 
         self.horn_coding = horn_encoding()
         if horn_ENCODE:
@@ -75,10 +78,22 @@ class subH(Hypergraph_ont):
             return None
         return (tail or {0}), (head or {-1})
 
+    def may_subsume(self, e):
+        """Eligibility of the clause e as a subsumer, the one policy for forward subsumption
+        (find_subsumer) and backward subsumption (deleteRedundantEdges). Every clause is
+        eligible, except top <= bot in a role-isolation sub-hypergraph pre[r]: D_Sigma(O) is read
+        from the clauses not D_1 u ... u not D_n of pre[r], and top <= bot is not exported, so it
+        must neither block nor delete any clause there (in particular not the empty-tail
+        premises T <= Q s.D of further r-Rule steps). In the main sub-hypergraph top <= bot
+        subsumes every clause (Theorems 4 and 5)."""
+        if self.type == 'sub':
+            return True
+        return bool(set(self.get_hyperedge_tail(e)) - {0} or set(self.get_hyperedge_head(e)) - {-1})
+
     def find_subsumer(self, tail, head):
         """Id of an edge whose clause subsumes tail -> head (subset of literals, modulo the
-        neutral 0 in tails and -1 in heads), or None. In a pre[r] sub-hypergraph, top <= bot is
-        not used as a subsumer."""
+        neutral 0 in tails and -1 in heads), or None. Only eligible clauses (may_subsume) are
+        used."""
         tail = set(tail) - {0}
         head = set(head) - {-1}
         cands = set()
@@ -93,21 +108,58 @@ class subH(Hypergraph_ont):
         for e in cands:
             t = set(self.get_hyperedge_tail(e)) - {0}
             h = set(self.get_hyperedge_head(e)) - {-1}
-            if not t and not h and self.type != 'sub':
-                # top <= bot must not block clauses in the role-isolation sub-hypergraphs
-                # (type pre[r]): D_Sigma(O) is read from their clauses not D_1 u ... u not D_n,
-                # and top <= bot itself is not exported (as in deleteRedundantEdges)
-                continue
-            if t <= tail and h <= head:
+            if t <= tail and h <= head and self.may_subsume(e):
                 return e
         return None
+
+    def unusable_definers(self, tail):
+        """Role isolation (pre[r] graphs, definer_literals set) only: True if the definers of
+        the tail are not usable, i.e. no role s has a literal Q s.D for every definer D of the
+        tail and A s.D for all of them but at most one. Such a clause is not derived.
+
+        This loses no conflict that get_result accepts (Def. 4 (i)) and changes nothing else:
+        * in pre[r] a negative definer leaves a clause only as part of the r-Rule premise
+          not D_1 u ... u not D_n (e_neg), whose definers are consumed together: the A-Rule
+          resolves on concept names only, and the r-Rule copies the whole tails of its other
+          premises into the conclusion. So the definers of a clause stay in all its
+          descendants until one of them is used as e_neg as a whole;
+        * e_neg for a role s needs Q s.D for all its definers and A s.D for all but at most one
+          (role_rule_premise_patterns (a), (b)); get_result accepts a clause for r only if all
+          its definers have a (qualifying) literal under r and at most one has no A r.D. Both
+          need a usable tail (the literals of cl(O) used here include those of the pre[r]
+          graph and the qualifying ones);
+        * supersets of an unusable set are unusable. Hence every descendant of a clause with an
+          unusable tail has one, is never e_neg and never accepted; and such a clause never
+          subsumes a clause with a usable tail. The clauses with usable tails, their
+          inferences and their subsumptions are therefore exactly those of the unpruned
+          saturation.
+        Nested roles keep what they need: e.g. E s.D_1 with A s.D_2 is usable for s; dropped are
+        only combinations no rule can consume, e.g. two existential-only definers of one role,
+        or definers of different roles. (After split_shared_definers every definer has exactly
+        one literal; the test is written for several to stay safe.)"""
+        if self.definer_literals is None:
+            return False
+        definers = [n for n in tail if self.is_definer(n)]
+        if len(definers) <= 1:
+            return False
+        roles = None
+        for D in definers:
+            rs = {r for _, r in self.definer_literals.get(D, ())}
+            roles = rs if roles is None else roles & rs
+            if not roles:
+                return True
+        for r in roles:
+            if sum(1 for D in definers if ('A', r) not in self.definer_literals[D]) <= 1:
+                return False
+        return True
 
     def add_derived_clause(self, tail, head, pre_edges):
         """Add the conclusion tail -> head of an inference with premises pre_edges (Horn atoms)
         and record the inference. Returns the new edge id, or None if the conclusion is a
-        tautology, already present, or subsumed by a clause of the hypergraph (forward
+        tautology, already present, subsumed by a clause of the hypergraph (forward
         subsumption: the subsuming clause stays and is used instead, which keeps the
-        saturation complete)."""
+        saturation complete), or (role isolation) has definers that can never be used
+        (unusable_definers)."""
         clause = self.canon_clause(tail, head)
         if clause is None:
             return None
@@ -119,7 +171,7 @@ class subH(Hypergraph_ont):
             # saturation loops terminate
             return None
         self.derived_clauses.add(key)
-        if self.find_subsumer(tail, head) is not None:
+        if self.unusable_definers(tail) or self.find_subsumer(tail, head) is not None:
             return None
         self.add_hyperedge(tail, head)
         new_id = self.get_hyperedge_id(tail, head)
@@ -159,25 +211,59 @@ class subH(Hypergraph_ont):
         return new_edges
 
     def deleteRedundantEdges(self, time_budget=10.0):
-        # delete clauses subsumed by another clause; this is only an optimisation, so it stops
-        # (keeping the remaining clauses) once the time budget is used up
+        """Delete the clauses subsumed by another (eligible, see may_subsume) clause. This is only
+        an optimisation, so it stops (keeping the remaining clauses) once the time budget is
+        used up. Three passes:
+          1. the clauses with an empty tail (T <= C) are minimised among themselves, once;
+          2. every clause with a non-empty tail is compared with the remaining empty-tail
+             clauses (T <= H subsumes C <= H' iff H is a subset of H'), found through an index
+             on one head literal of each empty-tail clause; an eligible T <= bot subsumes all;
+          3. clauses with a non-empty tail are compared within the groups of clauses sharing a
+             tail literal n (a subsumer with a non-empty tail shares all its tail literals with
+             the subsumed clause); nodes without forward edges are skipped."""
         deadline = time.monotonic() + time_budget
-        list_signature = list(self.get_node_set())
-        list_signature.sort(key=lambda x: len(self.get_forward_star(x)) if self.has_node(x) else 0)
+
+        def literals(e):
+            return (frozenset(self.get_hyperedge_tail(e)) - {0},
+                    frozenset(self.get_hyperedge_head(e)) - {-1})
+
+        empty_tail = list(self.get_forward_star(0)) if self.has_node(0) else []
+        if len(empty_tail) > 1:
+            self.filter_redundancy_new(empty_tail, deadline)
+        empty_tail = [e for e in empty_tail if self.has_hyperedge_id(e) and self.may_subsume(e)]
+
+        if empty_tail:
+            bottom = [e for e in empty_tail if not literals(e)[1]]
+            index = {}
+            for e in empty_tail:
+                if not bottom:
+                    index.setdefault(min(literals(e)[1], key=str), []).append(e)
+            for c in list(self.get_hyperedge_id_set()):
+                if time.monotonic() > deadline:
+                    log('subsumption deletion stopped (time budget used)')
+                    return
+                tail_c, head_c = literals(c)
+                if not tail_c:
+                    continue  # empty-tail clauses were handled in pass 1
+                if bottom:
+                    subsumers = bottom
+                else:
+                    subsumers = [e for h in head_c for e in index.get(h, ())]
+                for e in subsumers:
+                    if self.smaller(e, c):
+                        self.remove_hyperedge(c)
+                        break
+
+        list_signature = [n for n in self.get_node_set() if n != 0]
+        list_signature.sort(key=lambda x: len(self.get_forward_star(x)))
         for n in list_signature:
             if time.monotonic() > deadline:
                 log('subsumption deletion stopped (time budget used)')
                 break
             if self.has_node(n):
-                edgesBContain_n = set(self.get_forward_star(n))
-                if n != 0 and self.has_node(0):
-                    # clauses with an empty tail (T <= C) subsume clauses of every group; T <= bot
-                    # is left out, it must not replace the clauses not D_1 u ... u not D_n that
-                    # D_Sigma(O) is read from
-                    edgesBContain_n.update(e for e in self.get_forward_star(0)
-                                           if self.get_hyperedge_head(e) != {-1})
+                edgesBContain_n = self.get_forward_star(n)
                 if len(edgesBContain_n) > 1:
-                    self.filter_redundancy_new(edgesBContain_n, deadline)
+                    self.filter_redundancy_new(set(edgesBContain_n), deadline)
         return
 
     def forget_new(self, orginalEdges, signature_c):
@@ -273,7 +359,7 @@ class subH(Hypergraph_ont):
             for j in range(i):
                 if j not in delete_ind:
                     e_j = set_e[j]
-                    if self.smaller(e_j, e_i):
+                    if self.may_subsume(e_j) and self.smaller(e_j, e_i):
                         delete_ind.add(i)
                         break
 
@@ -311,28 +397,60 @@ class subH(Hypergraph_ont):
         list_nodes[k] is the role literal Q r.D_k resolved in the k-th premise, e_neg the clause
         not D_1 u ... u not D_n. For every choice of premises C_k u list_nodes[k] the conclusion
         C_1 u ... u C_n u extra_head is added. The conclusions are built premise by premise;
-        partial conclusions that are equal are merged and tautological ones dropped (adding
-        literals keeps them tautological). Returns the ids of the new edges."""
+        partial conclusions that are equal are merged and the hopeless ones dropped (see
+        hopeless below). Returns the ids of the new edges."""
+        # residual literals (tail, head) of the alternatives for every premise position
+        alternatives = []
+        for node in list_nodes:
+            alts = [(e_k, frozenset(self.get_hyperedge_tail(e_k)) - {0},
+                     frozenset(self.get_hyperedge_head(e_k)) - {node, -1})
+                    for e_k in self.get_backward_star(node)]
+            if not alts:
+                return set([])
+            alternatives.append(alts)
+        # mandatory[k]: the literals that every choice of premises for the positions k, k+1, ...
+        # adds (per position, the literals common to all its alternatives)
+        n = len(list_nodes)
+        mandatory = [(frozenset(), frozenset())] * (n + 1)
+        for k in reversed(range(n)):
+            alts = alternatives[k]
+            mandatory[k] = (mandatory[k + 1][0] | frozenset.intersection(*(a[1] for a in alts)),
+                            mandatory[k + 1][1] | frozenset.intersection(*(a[2] for a in alts)))
+
+        def hopeless(tail, head, k):
+            """Look-ahead for a partial conclusion tail -> head built from the positions < k.
+            Every conclusion completing it contains tail | mandatory[k][0] -> head |
+            mandatory[k][1] (premises only add literals, and every alternative of a position
+            contains that position's mandatory literals; skipping a premise already used only
+            restricts the choices). So the partial conclusion can be dropped without losing a
+            non-redundant conclusion if this lower bound is
+              - a tautology: then so is every completion (adding literals keeps it one);
+              - subsumed by an (eligible) clause of the hypergraph: then so is every completion,
+                and add_derived_clause would reject each of them (forward subsumption; the
+                subsuming clause stays and is used instead, which keeps the saturation
+                complete);
+              - a clause whose definers can never be used (unusable_definers): then so is
+                every completion (that property is preserved by adding literals).
+            With mandatory[n] empty this is the plain test of the partial conclusion itself."""
+            t, h = tail | mandatory[k][0], head | mandatory[k][1]
+            return bool(t & h) or self.unusable_definers(t) or self.find_subsumer(t, h) is not None
+
+        if hopeless(frozenset(), frozenset(extra_head), 0):
+            return set([])
         # partial conclusion (tail, head) -> premise edges used for it
         partial = {(frozenset(), frozenset(extra_head)): ()}
-        for node in list_nodes:
+        for k in range(n):
             nxt = {}
-            for e_k in self.get_backward_star(node):
-                tail_k = frozenset(self.get_hyperedge_tail(e_k)) - {0}
-                head_k = frozenset(self.get_hyperedge_head(e_k)) - {node, -1}
+            for e_k, tail_k, head_k in alternatives[k]:
                 for (tail, head), premises in partial.items():
                     if e_k in premises:
                         # one clause used twice: the conclusion contains that premise
                         continue
                     new_tail, new_head = tail | tail_k, head | head_k
-                    if new_tail & new_head:
-                        continue
                     key = (new_tail, new_head)
                     if key in nxt:
                         continue
-                    if self.find_subsumer(new_tail, new_head) is not None:
-                        # adding premises only adds literals: every conclusion built
-                        # from this partial one is subsumed by the same clause
+                    if hopeless(new_tail, new_head, k + 1):
                         continue
                     # keep the partial conclusions subsumption-minimal: completing a weaker one
                     # adds the same residual literals, so its conclusions are subsumed by those
@@ -340,8 +458,8 @@ class subH(Hypergraph_ont):
                     # that would be added, by that premise itself)
                     if any(t <= new_tail and h <= new_head for (t, h) in nxt):
                         continue
-                    for k in [k for k in nxt if new_tail <= k[0] and new_head <= k[1]]:
-                        del nxt[k]
+                    for key_old in [x for x in nxt if new_tail <= x[0] and new_head <= x[1]]:
+                        del nxt[key_old]
                     nxt[key] = premises + (e_k,)
             partial = nxt
             if not partial:

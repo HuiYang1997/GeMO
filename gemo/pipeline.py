@@ -186,6 +186,25 @@ class traversalH(resolution):
 
         return self.sub_H.get_hyperedge_id_set()
 
+    def definers_in_edges(self):
+        """The definers occurring in the clauses of sub_H (as not D or in Q r.D); HALP keeps
+        isolated nodes, so the node set may contain definers that no clause mentions."""
+        H = self.sub_H
+        found = set()
+        for e in H.get_hyperedge_id_set():
+            found.update(n for n in H.get_hyperedge_tail(e) if H.is_definer(n))
+            found.update(H.get_role_and_definer(n)[0] for n in H.get_hyperedge_head(e) if isinstance(n, frozenset))
+        return found
+
+    def simplify(self):
+        """Delete subsumed clauses (Theorem 4), then the clauses with a definer that no
+        remaining clause refers to (Definition 6, step 2). Returns True if a clause was
+        deleted."""
+        before = len(self.sub_H.get_hyperedge_id_set())
+        self.sub_H.deleteRedundantEdges()
+        self.delete_unreferenced_definers()
+        return len(self.sub_H.get_hyperedge_id_set()) != before
+
     def delete_unreferenced_definers(self):
         """Definition 6, step 2, for definers: delete every clause containing not-D when no
         remaining clause contains a literal Q r.D (e.g. because role elimination deleted it).
@@ -246,9 +265,6 @@ class traversalH(resolution):
         for e in all_edges:
             self.sub_H.remove_hyperedge(e)
 
-        size_result, len_result, maxLenAxiomInResult = self.sub_H.getLength()
-        return size_result, len_result, maxLenAxiomInResult
-
     def D_prop(self, type_delete=False):
         subHDefiners = set([])
         for n in self.sub_H.get_node_set():
@@ -266,10 +282,6 @@ class traversalH(resolution):
 
         log("D_prop", len(subHDefiners), len(self.sub_H.sig_r))
         self.sub_H.D_prop(subHDefiners)
-        log(len(self.sub_H.get_backward_star(-1)))
-
-        size_result, len_result, max_len_result = self.sub_H.getLength()
-        return size_result, len_result, max_len_result
 
     def main(self, path_gm_star=None, path_gm=None, path_dm_clauses=None):
         """Compute gm*_Sigma(O) (and optionally gm_Sigma(O) and the traced clauses of the
@@ -323,15 +335,28 @@ class traversalH(resolution):
             # gm_Sigma(O) of Theorem 4: definers replaced by C_D, no optimisation
             self.sub_H.hypergraph2ont(path_gm, 'gmStar')
 
-        # optimization step
+        # optimization step (Thm. 5): Op1, then Op2, then the processing of Thm. 4
         self.D_ELim()
+        # conD-Elim may derive clauses (e.g. C <= bot) that subsume whole branches: delete them
+        # (and the clauses of definers no longer referred to) before D-Prop expands them. Both
+        # deletions keep the clause set equivalent (modulo the deleted definers), so D-Prop
+        # still applies to it.
+        self.simplify()
         self.D_prop()
-        # Thm. 5: Op1/Op2 are followed by the processing of Thm. 4, including the deletion of
-        # subsumed axioms (conD-Elim may derive C <= bot, D-Prop may weaken restrictions)
-        self.sub_H.deleteRedundantEdges()
+        # D-Prop may weaken restrictions, so delete subsumed clauses again. Deleting a clause
+        # Q r.D can leave clauses with not D that nothing refers to; deleting those can make
+        # D-Prop applicable to further definers (their mixed clauses not D u not D' u C are
+        # gone). Repeat while D-Prop eliminates definers (at most once per definer).
+        while self.simplify():
+            definers = self.definers_in_edges()
+            if not definers:
+                break
+            self.D_prop()
+            if self.definers_in_edges() == definers:
+                break
         size_gm_new, len_gm_new, max_gm_new = self.sub_H.getLength()
 
-        len_DefinersLeft = len({n for n in self.sub_H.get_node_set() if isinstance(n, str) and n[0] == 'D'})
+        len_DefinersLeft = len(self.definers_in_edges())
 
         # save gm^* module
         if path_gm_star:
