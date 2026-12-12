@@ -1,5 +1,6 @@
 # from halp.directed_hypergraph import DirectedHypergraph
 import copy
+import heapq
 import time
 
 from .hypergraph_ont import Hypergraph_ont
@@ -180,20 +181,77 @@ class subH(Hypergraph_ont):
                     self.filter_redundancy_new(edgesBContain_n, deadline)
         return
 
+    # resolvent pairs examined exactly when the elimination cost of a name is computed; above
+    # this, the product of the occurrence counts is used as an estimate
+    ELIMINATION_COST_LIMIT = 4096
+
+    def elimination_cost(self, A):
+        """Number of non-tautological resolvents on the concept name A (A-rule with every pair
+        of a clause with A and a clause with not A): the clauses that eliminating A adds before
+        subsumption. Estimated by the product of the occurrence counts if that is large."""
+        e_pos = self.get_backward_star(A)
+        e_neg = self.get_forward_star(A)
+        if len(e_pos) * len(e_neg) > self.ELIMINATION_COST_LIMIT:
+            return len(e_pos) * len(e_neg)
+        neg = [(set(self.get_hyperedge_tail(e)), set(self.get_hyperedge_head(e)) - {A}) for e in e_neg]
+        cost = 0
+        for e in e_pos:
+            tail_p = set(self.get_hyperedge_tail(e))
+            head_p = set(self.get_hyperedge_head(e)) - {A}
+            for tail_n, head_n in neg:
+                # the premises are not tautologies (and tails never contain bottom, heads never
+                # top), so the resolvent is one iff a name of one premise's tail occurs in the
+                # other premise's head
+                if tail_p.isdisjoint(head_n) and tail_n.isdisjoint(head_p):
+                    cost += 1
+        return cost
+
+    def eliminate_names(self, names):
+        """Eliminate the concept names (A-rule, Davis-Putnam style: all resolvents on A are added,
+        then the clauses with A are removed). The order does not change the result up to
+        equivalence, but it can change the number of intermediate clauses exponentially, so it
+        is chosen dynamically: next is the name with the fewest non-tautological resolvents
+        (elimination_cost) in the current clauses; the costs of the names sharing a clause with
+        the eliminated one are recomputed after each step. Ties: fewer occurrences, then the
+        smaller id (deterministic)."""
+        names = {n for n in names if self.has_node(n)}
+        cost = {}
+        heap = []
+
+        def push(n):
+            c = (self.elimination_cost(n),
+                 len(self.get_backward_star(n)) + len(self.get_forward_star(n)), n)
+            cost[n] = c
+            heapq.heappush(heap, c)
+
+        for n in names:
+            push(n)
+        while heap:
+            c = heapq.heappop(heap)
+            n = c[2]
+            if n not in names or cost.get(n) != c:
+                continue  # eliminated, or a stale entry
+            names.discard(n)
+            touched = set()
+            for e in set(self.get_forward_star(n)) | set(self.get_backward_star(n)):
+                touched.update(self.get_hyperedge_tail(e))
+                touched.update(self.get_hyperedge_head(e))
+            self.forget_one(n, None, None)
+            self.remove_node(n)
+            for m in touched & names:
+                if self.has_node(m):
+                    push(m)
+                else:
+                    names.discard(m)
+        return
+
     def forget_new(self, orginalEdges, signature_c):
         # forget (by the A-rule) all concept names except those in signature_c; definers,
         # top and bottom are kept. signature_c may be empty.
         nodes_list = [n for n in self.get_node_set() if isinstance(n, int)
                       and n != -1 and n != 0 and (n not in signature_c)]
-
-        nodes_list.sort(key=lambda x: len(self.get_backward_star(x)) * len(self.get_forward_star(x)))
-
-        self.nodes2forget = tuple(nodes_list)
-        log("nodes to forget", self.nodes2forget)
-        for n in self.nodes2forget:
-            self.forget_one(n, orginalEdges, orginalEdges)
-            self.remove_node(n)
-
+        log("nodes to forget", nodes_list)
+        self.eliminate_names(nodes_list)
         self.deleteRedundantEdges()
         return
 
@@ -458,12 +516,7 @@ class subH(Hypergraph_ont):
         clauses with A are removed), and the r-Rule is applied until nothing new is derived.
         Afterwards every clause not D_1 u ... u not D_n entailed by the clauses is subsumed by a
         clause of this form in the hypergraph."""
-        names = [n for n in self.get_node_set() if isinstance(n, int) and n > 0]
-        names.sort(key=lambda x: len(self.get_backward_star(x)) * len(self.get_forward_star(x)))
-        for n in names:
-            if self.has_node(n):
-                self.forget_one(n, None, None)
-                self.remove_node(n)
+        self.eliminate_names([n for n in self.get_node_set() if isinstance(n, int) and n > 0])
 
         self.deleteRedundantEdges()
 
@@ -558,27 +611,12 @@ class subH(Hypergraph_ont):
                 return None, None
 
         assert set_counjunct
-
-        def disj(ds):
-            ds = sorted(ds)
-            if not ds:
-                return 'owl:Nothing'
-            return ds[0] if len(ds) == 1 else f'(or {" ".join(ds)})'
-
-        def conj(parts):
-            parts = sorted(set(parts))
-            return parts[0] if len(parts) == 1 else f"(and {' '.join(parts)})"
-
-        # factor out the disjuncts common to all clauses: (C u E_1) n ... n (C u E_n) is
-        # written C u (E_1 n ... n E_n), so a restriction copied into several clauses by the
-        # CNF is written once
-        common = frozenset.intersection(*set_counjunct) if len(set_counjunct) > 1 else frozenset()
-        if not common:
-            return conj([disj(c) for c in set_counjunct]), list_edges
-        rests = [c - common for c in set_counjunct]
-        if any(not r for r in rests):
-            return disj(common), list_edges
-        return disj(list(common) + [conj([disj(r) for r in rests])]), list_edges
+        # C_2 n ... n C_n, factored as for C_D (LazyCD): a restriction shared by several C_j is
+        # written once; the literals are parsed into the shared expression table, so equal
+        # subexpressions (e.g. propagated fillers) are represented once
+        E = self.D2CD.exprs
+        expr = E.factor([[E.parse(lit) for lit in c] for c in set_counjunct])
+        return E.text(expr), list_edges
 
     def D_prop_one_D(self, D, conjunct_tail, edgesGenerateConjunctTail):
         # conjunct_tail (string): conjunction of all C of the form:  \neg D  \sqcup C,
@@ -611,7 +649,8 @@ class subH(Hypergraph_ont):
                 tail = self.get_hyperedge_tail(e_id)
                 head = self.get_hyperedge_head(e_id)
 
-                new_head = []
+                # a set: distinct definers can propagate to the same restriction
+                new_head = set()
                 for n in head:
                     if isinstance(n, frozenset) and D in n:
                         r = self.get_role(n)
@@ -623,9 +662,9 @@ class subH(Hypergraph_ont):
                                 new_n = 'owl:Thing'
                             else:
                                 new_n = f"(all <{self.role_name(r)}> {conjunct_tail})"
-                        new_head.append(new_n)
+                        new_head.add(new_n)
                     else:
-                        new_head.append(n)
+                        new_head.add(n)
 
                 if "owl:Thing" in new_head:
                     # ignore tautology
