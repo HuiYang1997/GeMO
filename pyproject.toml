@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemo"
+version = "1.0.0"
+description = "GeMo: computation of general modules (and deductive modules) for ALC ontologies (IJCAI 2023)"
+readme = "README.md"
+requires-python = ">=3.7"
+dependencies = ["halp==1.0.0", "func_timeout>=4.3.5"]
+
+[project.scripts]
+gemo = "gemo.cli:main"
+
+[tool.setuptools]
+packages = ["gemo"]
+
+[tool.setuptools.package-data]
+gemo = ["jars/*.jar"]

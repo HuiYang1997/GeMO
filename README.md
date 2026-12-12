@@ -1,15 +1,116 @@
-# GeMo
+# GeMo — General Modules for ALC Ontologies
 
-This is a protype algorithm of the algorithm GeMo. One can obtain the clauses set for each signature  by running:
+GeMo computes **general modules** of ALC ontologies, as described in
 
-``python main.py test.owl sig_test``
+> Hui Yang, Patrick Koopmann, Yue Ma, Nicole Bidoit.
+> *Efficient Computation of General Modules for ALC Ontologies.* IJCAI 2023, pp. 3356–3364.
+> [paper](https://ijcai.org/proceedings/2023/0374.pdf) · [extended version](https://arxiv.org/abs/2305.09503)
 
->1. "test.owl" is the path of input ontology;
->2. "sig_test" is the path of input signature, we require this file contain two lines:
->>The first line is all the concept names combined by " ";
-> 
->> The second line is all the role names combined by " ".
+Given an ontology **O** and a signature **Σ** (concept and role names), a general module **M**
+satisfies (i) O ⊨ M and (ii) M preserves every entailment of O that uses only names of Σ.
+Unlike classical modules, M may contain new axioms (often much shorter), and unlike uniform
+interpolants it may use names outside Σ, so it never blows up triple-exponentially.
 
-The result gmStar module is saved in "gmStar.owl". If there is definers left, one can apply LETHE or other existing 
-tools on "gmStar.owl" for computing uniform interpolants. LETHE could be find in 
-(https://lat.inf.tu-dresden.de/~koopmann/LETHE/).
+GeMo returns
+
+| output | meaning | paper |
+|---|---|---|
+| `gm*` (default output) | optimised general module | Theorem 5 |
+| `dm` (optional) | deductive module: a **subset of O** that preserves all Σ-entailments | Theorem 6 |
+| `gm` (optional) | general module before the optimisations Op1/Op2 | Theorem 4 |
+
+This repository is the cleaned-up and corrected version of the prototype published as the
+Docker image [`yh1997/demo_gemo`](https://hub.docker.com/r/yh1997/demo_gemo)
+(its original code is the first commit of this repository). The list of corrections is in
+[`docs/CHANGES.md`](docs/CHANGES.md).
+
+## Requirements
+
+* Python ≥ 3.7 with `halp==1.0.0` and `func_timeout` (`pip install -r requirements.txt`)
+* Java ≥ 8 on the `PATH` (the bundled jars normalise the ontology and extract locality modules)
+
+## Installation
+
+```bash
+git clone <this repository> GeMo && cd GeMo
+pip install .            # installs the 'gemo' command (or: pip install -r requirements.txt)
+```
+
+## End-to-end usage
+
+```bash
+gemo ONTOLOGY SIGNATURE                   # writes gm* to ./gmStar.owl
+gemo ONTOLOGY SIGNATURE -o result.owl --deductive-module dm.owl --summary summary.json
+python -m gemo ONTOLOGY SIGNATURE -o -    # print gm* to standard output
+python main.py ONTOLOGY SIGNATURE         # command of the original prototype, still works
+```
+
+Example:
+
+```bash
+gemo examples/test.owl examples/sig_test -o -
+```
+
+Options: `--general-module FILE` (gm), `--timeout SECONDS`, `--keep-workspace DIR`
+(intermediate files), `-v` (algorithm trace on stderr). Exit code: 0 ok, 3 time-out, 1 error.
+
+**Ontology**: any format the OWL API reads (functional syntax, RDF/XML, OWL/XML, ...).
+The ALC part of the TBox is used (role hierarchies, number restrictions, ABox assertions etc.
+are ignored by the normaliser).
+
+**Signature file**: the first line holds the concept names, the second line the role names, as
+full IRIs separated by spaces (`<...>` brackets are optional). Names are also classified with
+the ontology's signature, so one name per line works too. Names that do not occur in the
+ontology are ignored (a warning lists them).
+
+### Python API
+
+```python
+from gemo import compute_general_module
+
+res = compute_general_module("examples/test.owl", "examples/sig_test", deductive_module=True)
+print(res.status)            # 'ok' | 'timeout' | 'error'
+print(res.gm_star)           # gm* in OWL functional syntax
+print(res.deductive_module)  # dm, a subset of the input ontology
+print(res.stats)             # sizes / lengths
+```
+
+## How it works
+
+1. **Normalisation** `cl(O)` with definers (`gemo/jars/Ont2clauses.jar`), and a locality-based
+   ⊤⊥\*-module for Σ to restrict the input (`gemo/jars/locality-module.jar`).
+2. **Role isolation** `RI_Σ`: the sets D_Σ(O) of definers whose conjunction is unsatisfiable,
+   computed by resolution on a hypergraph encoding of the clauses.
+3. **Role forgetting** `rolE_Σ` (r-Rule), then **concept forgetting** `conE_Σ` (A-Rule).
+4. **Definer elimination**: conD-Elim and D-Prop (Op1/Op2), then every remaining definer D is
+   replaced by the concept C_D it stands for → `gm*`.
+5. **Deductive module**: inferences are Horn-encoded and traced back to the clauses of cl(O)
+   and from there to the axioms of O → `dm`.
+
+## Protégé plugin
+
+`protege-plugin/` contains a Protégé Desktop 5.6 plugin (view *GeMo General Module* and menu
+*Tools ▸ GeMo: compute general module...*). See [`protege-plugin/README.md`](protege-plugin/README.md).
+
+## Tests
+
+```bash
+python tests/run_suite.py --generate 200 --seed 1 --dm   # random ALC ontologies, checked by HermiT
+python -m pytest tests                                    # examples of the paper
+```
+
+The suite checks every result with `tests/oracle/GeMoOracle.java`: soundness (O ⊨ result, by
+HermiT) and preservation of Σ-entailments (sampled Σ-axioms and LETHE's uniform interpolant).
+
+## Citation
+
+```bibtex
+@inproceedings{YangKMB23,
+  author    = {Hui Yang and Patrick Koopmann and Yue Ma and Nicole Bidoit},
+  title     = {Efficient Computation of General Modules for {ALC} Ontologies},
+  booktitle = {Proceedings of the Thirty-Second International Joint Conference on
+               Artificial Intelligence, {IJCAI} 2023},
+  pages     = {3356--3364},
+  year      = {2023}
+}
+```
