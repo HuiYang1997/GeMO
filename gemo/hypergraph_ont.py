@@ -40,11 +40,53 @@ def remaining(deadline):
     return None if deadline is None else deadline - time.time()
 
 
+class _Launching:
+    """Deferred termination while a child process is started and registered.
+
+    The SIGTERM handler of the command line (sigterm_exit) raises SystemExit in the main thread,
+    between any two bytecodes. Raised between the creation of a child process and its
+    registration in ChildProcesses, it would leave a JVM that nobody stops. While the main thread
+    is in this critical section the handler only records the signal; SystemExit is raised when
+    the section ends, i.e. after the child is registered (and is then stopped by
+    ChildProcesses.terminate). Other threads need no deferral: the handler never runs there,
+    and terminate() waits (lock) for a launch in progress."""
+    depth = 0          # nesting depth of the main thread in the critical section
+    pending = None     # exit status of a deferred SIGTERM
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            _Launching.depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        if threading.current_thread() is threading.main_thread():
+            _Launching.depth -= 1
+            if _Launching.depth == 0 and _Launching.pending is not None:
+                status, _Launching.pending = _Launching.pending, None
+                raise SystemExit(status)
+        return False
+
+
+def sigterm_exit(signum, frame):
+    """SIGTERM handler of the command line: exit (status 128 + signum) through the normal
+    clean-up, which stops the Java processes of the run and removes its workspace; deferred while
+    the main thread starts a child process (see _Launching)."""
+    if _Launching.depth > 0:
+        _Launching.pending = 128 + signum
+        return
+    raise SystemExit(128 + signum)
+
+
+def _popen(command):
+    return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
 class ChildProcesses:
     """The Java processes started for one GeMo run, by any thread (func_timeout runs parts of
     the pipeline in worker threads). terminate() stops and reaps them and refuses new ones, so
     that a time-out or a signal (SIGTERM) never leaves a JVM running after the run's workspace
-    is deleted."""
+    is deleted. A process is created and registered under the lock (terminate() waits for a
+    launch in progress) and, in the main thread, with SIGTERM deferred (_Launching)."""
 
     def __init__(self):
         self._procs = set()
@@ -55,7 +97,7 @@ class ChildProcesses:
         with self._lock:
             if self._closed:
                 raise JavaTimeout("the run was stopped")
-            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            proc = _popen(command)
             self._procs.add(proc)
         return proc
 
@@ -108,24 +150,25 @@ def run_java(args, timeout=None):
     if timeout is not None and timeout <= 0:
         raise JavaTimeout("time limit reached")
     group = ChildProcesses.current()
-    if group is not None:
-        proc = group.start(command)
-    else:
-        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    proc = None
     try:
+        with _Launching():   # a SIGTERM is raised after this block, with proc set (and registered)
+            proc = group.start(command) if group is not None else _popen(command)
         output, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _stop(proc)
         raise JavaTimeout("time limit reached")
     except BaseException:
         # e.g. SystemExit raised by the SIGTERM handler, or func_timeout stopping the thread
-        _stop(proc)
+        if proc is not None:
+            _stop(proc)
         raise
     finally:
-        if group is not None:
-            group.discard(proc)
-        if proc.stdout:
-            proc.stdout.close()
+        if proc is not None:
+            if group is not None:
+                group.discard(proc)
+            if proc.stdout:
+                proc.stdout.close()
     if proc.returncode != 0:
         tail = output.decode("utf-8", "replace")[-2000:]
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(command)}\n{tail}")
