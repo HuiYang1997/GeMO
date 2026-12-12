@@ -40,7 +40,10 @@ Restart Protégé after copying the jar.
    - in the class hierarchy, select classes, then click *Add selected class* or *Add class +
      subclasses*;
    - select object properties, then click *Add selected property*;
-   - or type names and click *Add names*.
+   - or type names and click *Add names*. A full IRI, written in angle brackets
+     (`<http://example.org/A>`) or containing `://`, selects exactly the entity with that IRI. A
+     short name selects the entity with that IRI fragment (`A` or `#A`) or that rendering; if it
+     matches several entities, nothing is added and the plugin asks for the full IRI.
 3. Under *Options*:
    - **Python**: the interpreter. A path, or a command such as `conda run -n gemo python`.
    - **GeMo home**: a GeMo checkout, used when GeMo is not installed with pip.
@@ -49,8 +52,12 @@ Restart Protégé after copying the jar.
 4. Click **Compute general module**. The *Log* tab shows GeMo's output, and **Cancel** stops the run. When the run
    ends, the *gm\**, *dm* and *gm* tabs show the results.
 
-The plugin sends GeMo the logical axioms of the imports closure, without annotations. GeMo
-supports ALC: axioms outside ALC are ignored by its normaliser.
+The plugin sends GeMo the logical axioms of the imports closure exactly as they are, with their
+annotations, so the axioms of dm are axioms of the active ontology (or its imports), annotations
+included. GeMo supports ALC: axioms outside ALC are ignored by its normaliser.
+
+Each run uses a new temporary directory, deleted when the run ends; relative paths in the options
+(Python, GeMo home) are resolved against Protégé's working directory.
 
 ## Tests
 

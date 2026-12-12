@@ -35,6 +35,7 @@ import javax.swing.JTextField;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingWorker;
 
+import org.gemo.protege.core.EntityLookup;
 import org.gemo.protege.core.GemoJob;
 import org.gemo.protege.core.GemoSettings;
 import org.gemo.protege.core.SignatureFile;
@@ -43,12 +44,12 @@ import org.protege.editor.core.prefs.PreferencesManager;
 import org.protege.editor.owl.OWLEditorKit;
 import org.protege.editor.owl.model.OWLModelManager;
 import org.semanticweb.owlapi.apibinding.OWLManager;
+import org.semanticweb.owlapi.io.StringDocumentSource;
 import org.semanticweb.owlapi.model.AddAxiom;
 import org.semanticweb.owlapi.model.IRI;
 import org.semanticweb.owlapi.model.OWLAxiom;
 import org.semanticweb.owlapi.model.OWLClass;
 import org.semanticweb.owlapi.model.OWLEntity;
-import org.semanticweb.owlapi.model.OWLObjectProperty;
 import org.semanticweb.owlapi.model.OWLOntology;
 import org.semanticweb.owlapi.model.OWLOntologyChange;
 import org.semanticweb.owlapi.model.OWLOntologyID;
@@ -138,7 +139,8 @@ public final class GemoPanel extends JPanel {
         addProp.addActionListener(e -> addSelected(true, false));
         addNames.addActionListener(e -> addTypedNames());
         nameField.addActionListener(e -> addTypedNames());
-        nameField.setToolTipText("IRIs, IRI fragments or rendered names, separated by spaces");
+        nameField.setToolTipText("Names separated by spaces: full IRIs (<http://...>, exact match only), "
+                + "or short names (IRI fragments or rendered names)");
         add.add(addClass);
         add.add(addSub);
         add.add(addProp);
@@ -215,8 +217,8 @@ public final class GemoPanel extends JPanel {
         List<String> unknown = new ArrayList<>();
         List<String> ambiguous = new ArrayList<>();
         for (String raw : SignatureFile.tokens(text)) {
-            String n = raw.startsWith("<") && raw.endsWith(">") ? raw.substring(1, raw.length() - 1) : raw;
-            List<OWLEntity> found = resolve(ont, n);
+            String n = EntityLookup.name(raw);
+            List<OWLEntity> found = EntityLookup.resolve(ont, raw, mm()::getRendering);
             if (found.isEmpty()) {
                 unknown.add(n);
             } else if (found.size() > 1 && !allSameIri(found)) {
@@ -238,7 +240,7 @@ public final class GemoPanel extends JPanel {
             msgs.add("Not found in the active ontology (imports closure): " + String.join(", ", unknown));
         }
         if (!ambiguous.isEmpty()) {
-            msgs.add("Ambiguous, not added (type the full IRI): " + String.join("; ", ambiguous));
+            msgs.add("Ambiguous, not added (type the full IRI in angle brackets): " + String.join("; ", ambiguous));
         }
         if (!msgs.isEmpty()) {
             message(String.join(". ", msgs));
@@ -251,43 +253,6 @@ public final class GemoPanel extends JPanel {
             iris.add(e.getIRI());
         }
         return iris.size() == 1;
-    }
-
-    /** Classes and object properties named n: by full IRI, otherwise by fragment or rendering. */
-    private List<OWLEntity> resolve(OWLOntology ont, String n) {
-        Set<OWLEntity> exact = new java.util.LinkedHashSet<>();
-        IRI iri = IRI.create(n);
-        for (OWLOntology o : ont.getImportsClosure()) {
-            if (o.containsClassInSignature(iri)) {
-                exact.add(o.getOWLOntologyManager().getOWLDataFactory().getOWLClass(iri));
-            }
-            if (o.containsObjectPropertyInSignature(iri)) {
-                exact.add(o.getOWLOntologyManager().getOWLDataFactory().getOWLObjectProperty(iri));
-            }
-        }
-        if (!exact.isEmpty()) {
-            return new ArrayList<>(exact);
-        }
-        Set<OWLEntity> byName = new java.util.LinkedHashSet<>();
-        for (OWLOntology o : ont.getImportsClosure()) {
-            for (OWLClass c : o.getClassesInSignature()) {
-                if (matches(c, n)) {
-                    byName.add(c);
-                }
-            }
-            for (OWLObjectProperty r : o.getObjectPropertiesInSignature()) {
-                if (matches(r, n)) {
-                    byName.add(r);
-                }
-            }
-        }
-        return new ArrayList<>(byName);
-    }
-
-    private boolean matches(OWLEntity e, String n) {
-        String iri = e.getIRI().toString();
-        String frag = n.startsWith("#") ? n.substring(1) : n;
-        return iri.endsWith("#" + frag) || iri.endsWith("/" + frag) || mm().getRendering(e).equals(n);
     }
 
     private static void addUnique(DefaultListModel<String> m, String s) {
@@ -407,8 +372,10 @@ public final class GemoPanel extends JPanel {
 
     private void cancel() {
         if (worker != null && !worker.isDone()) {
-            worker.job.cancel();
-            status.setText("Cancelling...");
+            // not accepted if the job has just completed: its result is about to be shown
+            if (worker.job.cancel()) {
+                status.setText("Cancelling...");
+            }
         }
     }
 
@@ -567,11 +534,9 @@ public final class GemoPanel extends JPanel {
                 return;
             }
             try {
-                Path tmp = Files.createTempFile("gemo-result-", ".owl");
-                Files.write(tmp, content.getBytes(StandardCharsets.UTF_8));
+                // parsed from the text in memory: no temporary file to leak when parsing fails
                 OWLOntologyManager scratch = OWLManager.createOWLOntologyManager();
-                OWLOntology parsed = scratch.loadOntologyFromOntologyDocument(tmp.toFile());
-                Files.deleteIfExists(tmp);
+                OWLOntology parsed = scratch.loadOntologyFromOntologyDocument(new StringDocumentSource(content));
                 Set<OWLAxiom> axioms = new TreeSet<>(parsed.getAxioms());
                 IRI iri = IRI.create("urn:gemo:" + name.replace("*", "star") + ":" + System.currentTimeMillis());
                 OWLOntology fresh = mm().createNewOntology(new OWLOntologyID(iri), java.net.URI.create(iri.toString()));

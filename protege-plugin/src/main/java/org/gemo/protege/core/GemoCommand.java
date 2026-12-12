@@ -17,13 +17,18 @@ public final class GemoCommand {
     private GemoCommand() {
     }
 
+    /**
+     * The command line. Every path in it is absolute (relative ones are resolved against the
+     * current directory of this JVM), because the process runs in another working directory.
+     */
     public static List<String> build(GemoSettings s, Path ontology, Path signature, Path outDir) {
+        outDir = outDir.toAbsolutePath().normalize();
         List<String> cmd = new ArrayList<>();
         cmd.addAll(splitInterpreter(s.python.trim()));
         cmd.add("-m");
         cmd.add("gemo");
-        cmd.add(ontology.toString());
-        cmd.add(signature.toString());
+        cmd.add(ontology.toAbsolutePath().normalize().toString());
+        cmd.add(signature.toAbsolutePath().normalize().toString());
         cmd.add("--output");
         cmd.add(outDir.resolve(GM_STAR).toString());
         if (s.deductiveModule) {
@@ -47,18 +52,25 @@ public final class GemoCommand {
     public static Map<String, String> environment(GemoSettings s, Map<String, String> current) {
         Map<String, String> env = new HashMap<>();
         if (s.gemoHome != null && !s.gemoHome.trim().isEmpty()) {
-            String home = s.gemoHome.trim();
+            String home = new java.io.File(s.gemoHome.trim()).getAbsolutePath();
             String old = current == null ? null : current.get("PYTHONPATH");
             env.put("PYTHONPATH", old == null || old.isEmpty() ? home : home + java.io.File.pathSeparator + old);
         }
         return env;
     }
 
-    /** Allows interpreters such as {@code "py -3"} or {@code "conda run -n x python"}. */
+    /**
+     * Allows interpreters such as {@code "py -3"} or {@code "conda run -n x python"}. An existing
+     * file given by a path is made absolute (the process runs in another working directory); a
+     * bare command name is left to the PATH lookup.
+     */
     static List<String> splitInterpreter(String python) {
         List<String> parts = new ArrayList<>();
-        if (new java.io.File(python).exists()) {
-            parts.add(python); // a path that may contain spaces
+        java.io.File f = new java.io.File(python);
+        if (f.exists()) {
+            // a path that may contain spaces
+            boolean isPath = python.indexOf('/') >= 0 || python.indexOf(java.io.File.separatorChar) >= 0;
+            parts.add(isPath ? f.getAbsolutePath() : python);
             return parts;
         }
         for (String p : python.split("\\s+")) {
