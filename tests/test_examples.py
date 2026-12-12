@@ -31,11 +31,12 @@ def run(name, **kw):
 
 
 def test_example1_gm_star():
-    # Example 1 / Table 1: forgetting B1..B4 and s
+    # Example 1 / Table 1: forgetting B1..B4 and s. The paper's result
+    # A1 <= E r.(not A2 u A3) u E r.A4 is written with the existential restrictions on r merged
+    # (E r.C u E r.D = E r.(C u D))
     result = run("paper_example1")
     assert axioms(result.gm_star) == axioms(
-        "SubClassOf(<A1> ObjectUnionOf(ObjectSomeValuesFrom(<r> ObjectUnionOf(ObjectComplementOf(<A2>) <A3>))"
-        " ObjectSomeValuesFrom(<r> <A4>)))")
+        "SubClassOf(<A1> ObjectSomeValuesFrom(<r> ObjectUnionOf(ObjectComplementOf(<A2>) <A3> <A4>)))")
 
 
 def test_example1_deductive_module():

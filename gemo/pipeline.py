@@ -228,8 +228,11 @@ class traversalH(resolution):
                 H.remove_hyperedge(e)
 
     def mapback2sub_ont(self):
+        # the goal: exactly the clauses whose axioms are written to gm* (output_edges: one
+        # representative per written axiom, no tautologies), so that dm traces only what gm*
+        # needs; the other clauses stay available as intermediate steps of their proofs
         con = 'Final'
-        pre_edges = [f"sub:{e}" for e in self.sub_H.get_hyperedge_id_set()]
+        pre_edges = [f"sub:{e}" for e in self.sub_H.output_edges()]
 
         self.sub_H.horn_coding.add_inferences(pre_edges, con)
 

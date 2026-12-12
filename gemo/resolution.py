@@ -653,50 +653,30 @@ class subH(Hypergraph_ont):
         else:
             return None
 
-    def split_nodes(self, e_id, head=None, tail=None, as_list=False):
-        # split node in hyperedge e_id to two part:
-        #   (i) the set of definers;
-        #   (ii) the disjoint concept of the rest part.
-        if not head:
-            head = self.get_hyperedge_head(e_id)
-
-        setrest = set([])
-        if head != {-1}:
-            for n in head:
-                if isinstance(n, str):
-                    # n is not definer
-                    assert n[0] != 'D'
-                    setrest.add(n)
-                else:
-                    assert isinstance(n, int)
-                    setrest.add(f"<{self.id2concept[n]}>")
-
-        if not tail:
-            tail = self.get_hyperedge_tail(e_id)
-
-        setDefiners = set([])
-        for n in tail:
+    def clause_literal_exprs(self, e_id):
+        """(definers of the tail, expression ids of the other literals) of the clause e_id: the
+        clause reads  not D_1 u ... u not D_n u C_1 u ... u C_k. Head literals are concept names
+        and concepts built by conD-Elim / D-Prop (no role literal Q r.D); top in the tail and
+        bottom in the head are neutral."""
+        E = self.D2CD.exprs
+        definers, literals = set(), []
+        for n in self.get_hyperedge_tail(e_id):
             if isinstance(n, str):
                 assert n[0] == 'D'
-                setDefiners.add(n)
-            else:
-                assert isinstance(n, int)
-                if n != 0:
-                    setrest.add(f'(not <{self.id2concept[n]}>)')
-
-        setrest = list(setrest)
-        setrest.sort()
-        if as_list:
-            return setDefiners, setrest
-        if not setrest:
-            # the clause is  not D_1 u ... u not D_n  (its disjunction of the rest is bottom)
-            return setDefiners, 'owl:Nothing'
-        elif len(setrest) == 1:
-            return setDefiners, setrest[0]
-        else:
-            return setDefiners, f'(or {" ".join(setrest)})'
+                definers.add(n)
+            elif n != 0:
+                literals.append(E.neg(self.node_expr(n)))
+        for n in self.get_hyperedge_head(e_id):
+            if n != -1:
+                assert isinstance(n, (int, str)) and not self.is_definer(n)
+                literals.append(self.node_expr(n))
+        return definers, literals
 
     def get_conjunct_tail_for_one_D(self, D):
+        """C_2 n ... n C_n for the clauses  not D u C_j  of D, as a graph node (concept_node; a
+        token of an expression id, owl:Thing if D has no clause), with the Horn atoms of these
+        clauses. (False, definers) if a clause of D has a role literal Q r.D' (D' is processed
+        first), (None, None) if a clause has a further negative definer."""
         if not self.has_node(D):
             return "owl:Thing", []
 
@@ -712,17 +692,14 @@ class subH(Hypergraph_ont):
             assert tail_e == {0} or 0 not in tail_e
             head_e = self.get_hyperedge_head(e_id)
             definersInHead = {self.get_role_and_definer(n)[0] for n in head_e if isinstance(n, frozenset)}
-            # log(self.get_hyperedge_attributes(e_id))
-            # log("definersInhead:", definersInHead)
             if definersInHead:
                 # we do not propogate on edges with literal QrD
                 # it is saved for next iteration
                 return False, definersInHead
 
-            e_setD, e_disjuncts = self.split_nodes(e_id, as_list=True)
-            # log("conjunct and tail of D", D, head_e, e_setD)
+            e_setD, e_disjuncts = self.clause_literal_exprs(e_id)
             if len(e_setD) == 1:
-                set_counjunct.append(frozenset(e_disjuncts))
+                set_counjunct.append(e_disjuncts)
                 list_edges.append(f"{self.type}:{e_id}")
             else:
                 log(self.get_hyperedge_attributes(e_id))
@@ -730,14 +707,16 @@ class subH(Hypergraph_ont):
 
         assert set_counjunct
         # C_2 n ... n C_n, factored as for C_D (LazyCD): a restriction shared by several C_j is
-        # written once; the literals are parsed into the shared expression table, so equal
-        # subexpressions (e.g. propagated fillers) are represented once
+        # written once. It stays an expression of the shared table (never rendered here): a
+        # propagated filler can be exponentially larger as a string than as a DAG
         E = self.D2CD.exprs
-        expr = E.factor([[E.parse(lit) for lit in c] for c in set_counjunct])
-        return E.text(expr), list_edges
+        return self.concept_node(E.factor(set_counjunct)), list_edges
 
     def D_prop_one_D(self, D, conjunct_tail, edgesGenerateConjunctTail):
-        # conjunct_tail (string): conjunction of all C of the form:  \neg D  \sqcup C,
+        # conjunct_tail (graph node of get_conjunct_tail_for_one_D): conjunction of all C of the
+        # form:  \neg D  \sqcup C
+        E = self.D2CD.exprs
+        filler = self.node_expr(conjunct_tail)
 
         # first delete all tautology coursed by replacing D to \top in Ar.D
         if not self.has_node(D):
@@ -773,13 +752,13 @@ class subH(Hypergraph_ont):
                     if isinstance(n, frozenset) and D in n:
                         r = self.get_role(n)
                         if 'E' in n:
-                            new_n = f"(some <{self.role_name(r)}> {conjunct_tail})"
+                            new_n = self.concept_node(E.quant('some', self.role_name(r), filler))
                         else:
                             assert 'A' in n
-                            if conjunct_tail == 'owl:Thing':
+                            if filler == E.TOP:
                                 new_n = 'owl:Thing'
                             else:
-                                new_n = f"(all <{self.role_name(r)}> {conjunct_tail})"
+                                new_n = self.concept_node(E.quant('all', self.role_name(r), filler))
                         new_head.add(new_n)
                     else:
                         new_head.add(n)
