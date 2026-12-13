@@ -854,7 +854,7 @@ public class GemoTools {
                 }
                 boolean known = !opened.equals(NO_IDENTITY) && !opened.equals(NOT_LOCAL) && !opened.equals(UNKNOWN_PATH);
                 // without an identity (no unix view, or no file there when it was read) GeMo
-                // does not count the list as complete on POSIX systems
+                // does not count the list as complete (unless it is the root document)
                 w.println("F\t" + hex(f.getPath()) + (known ? "\t" + opened : ""));
                 n++;
             }

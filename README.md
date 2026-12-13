@@ -53,9 +53,10 @@ gemo examples/test.owl examples/sig_test -o -
 
 Options: `--general-module FILE` (gm), `--timeout SECONDS` (one limit for the whole run,
 including every Java call and writing the results: a destination that cannot take them in time,
-e.g. a named pipe without a reader, makes the run a time-out; a finite number >= 0, 0 = no
-limit; with a limit, a diagnostic that the standard error cannot take in time, e.g. a full
-pipe, is dropped), `--keep-workspace DIR` (keep the intermediate files, in a new
+e.g. a named pipe without a reader, makes the run a time-out; a number from 0 to 1000000, 0 = no
+limit; with a limit, the diagnostics for a standard error that can block (a pipe, a terminal)
+are written in the background, never delaying the run, and what it cannot take by the limit
+plus a few seconds, e.g. a full pipe, is dropped), `--keep-workspace DIR` (keep the intermediate files, in a new
 subdirectory `run-*` of DIR; by default every run uses a private temporary directory that is
 removed at the end), `-v` (algorithm trace on stderr). Exit code: 0 ok, 3 time-out, 1 error,
 2 usage error.
@@ -88,14 +89,27 @@ appending to a file). The input files stay protected by their identity when they
 also if they are moved meanwhile, and an imported document that the OWL API reached through an
 HTTP redirect to a local file counts as well; the identity of an imported file is the one of the
 file that the OWL API read (taken when it started and finished reading it), and the signature
-file is read once, into the run's directory. No output may be the file of the standard error
-(where the diagnostics go), and the standard error may not be an input file (`2>>O.owl`: the
-run stops with exit code 2, or 1 if it is an imported document, without writing to it; while a
-regular file is the standard error, the diagnostics are held back until the documents of the
-input are known). If writing a result fails, the result files created by the run that were not
-completely written are removed. Nothing is written once the time limit is reached; a summary
-(e.g. of the time-out) gets a few more seconds. A summary that cannot be written makes the exit
-code 1. Input file names must be UTF-8 (and, outside a UTF-8 locale, ASCII): the Java tools
+file is read once, into the run's directory. No output may be the file, named pipe or socket of
+the standard error (where the diagnostics go; e.g. `--summary -` with `2>&1` is a usage error),
+and the standard error may not be an input file (`2>>O.owl`: the run stops with exit code 2, or 1
+if it is an imported document, without writing to it). While a regular file is the standard
+error, the diagnostics are held back (from the start, also those of a usage error) until the
+documents of the input are known; if the run ends before they are all known (usage error,
+missing file, a time-out before the input was read, a signal, an error), they are dropped,
+unless that file was empty when the run started (`2>log`): e.g. `2>>log` with a non-empty log
+then gets nothing (the exit code and the summary still tell what happened). An output that does
+not exist yet (for a dangling symbolic link: the file it names) is written to a private
+temporary file next to it (`.gemo-*.tmp`) and published under its name only once it is complete,
+and only if that name is still free (a hard link, which never replaces a file; on a file system
+without hard links, e.g. FAT, a rename, which outside Windows could replace a file created at
+that very moment): a failed or timed-out run leaves no new result file behind and never removes
+or replaces a file it did not create (an existing destination is written in place, and may be
+left truncated). Nothing is written once the time limit is reached; a summary (e.g. of the
+time-out) gets a few more seconds. A summary that cannot be written makes the exit code 1.
+**Windows**: Java cannot read file identities there, so an imported document (other than the
+ontology file itself, whose identity GeMo takes before it is read) cannot be recognised if it is
+moved: when the ontology imports local files, the documents of the input never count as all
+known, and no existing regular file is overwritten (write the results to new files). Input file names must be UTF-8 (and, outside a UTF-8 locale, ASCII): the Java tools
 must open exactly the file that GeMo checked, and the ontology file read is checked to be that
 file.
 

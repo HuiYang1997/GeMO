@@ -113,7 +113,7 @@ public class GeMoOracle {
         if (subset) {
             // (the time stamps that the OWL API puts in annotations of axioms it generates while
             // parsing, e.g. for DisjointClasses(A A), are normalised: the two parses can differ)
-            Normaliser nz = new Normaliser(man);
+            Normaliser nz = new Normaliser(man, ont.getAxioms(Imports.INCLUDED), res.getAxioms(Imports.INCLUDED));
             List<OWLAxiom> oAll = nz.all(ont.getAxioms(Imports.INCLUDED));
             List<OWLAxiom> oLogical = nz.all(ont.getLogicalAxioms(Imports.INCLUDED));
             Set<OWLAxiom> oPlain = new LinkedHashSet<>();
@@ -336,19 +336,41 @@ public class GeMoOracle {
      * 5.1.7) https://github.com/owlcs/owlapi/") and TIME is the time of parsing in the default
      * SimpleDateFormat of the JVM (e.g. "12/13/26, 2:27 AM"); two parses of the same document
      * can differ in TIME. Exactly that annotation, on an axiom of exactly that form, with a TIME
-     * that the default SimpleDateFormat formats back to itself, gets the fixed text STAMP for
+     * that the default SimpleDateFormat formats back to itself, gets the fixed text stamp for
      * TIME (property, datatype, the other annotations and the axiom stay as they are);
      * everything else, other annotations with similar text included, stays exactly as it is.
+     * stamp is chosen so that no literal of either ontology (at any place, nested annotations
+     * included) is GEN + " on " + stamp: a normalised literal is then never equal to a literal
+     * that was not normalised (e.g. one whose text is that of a normalised time stamp, which
+     * would otherwise pass as a time of parsing), only to another normalised one.
      * Two different axioms can become equal by this, so the normalised axioms of a document
      * are kept as a list, and each axiom of ONTOLOGY is matched by at most one of RESULT (see
      * AnonMatcher.distinct).
      */
     static final class Normaliser {
-        static final String STAMP = "<time of parsing>";
         final OWLDataFactory df;
         final String generated = org.semanticweb.owlapi.util.VersionInfo.getVersionInfo().getGeneratedByMessage() + " on ";
+        final String stamp;
 
-        Normaliser(OWLOntologyManager man) { df = man.getOWLDataFactory(); }
+        @SafeVarargs
+        Normaliser(OWLOntologyManager man, Collection<? extends OWLAxiom>... sources) {
+            df = man.getOWLDataFactory();
+            Set<String> literals = new HashSet<>();
+            OWLObjectDuplicator collect = new OWLObjectDuplicator(man) {
+                @Override
+                public OWLLiteral visit(OWLLiteral l) {
+                    literals.add(l.getLiteral());
+                    return l;
+                }
+            };
+            for (Collection<? extends OWLAxiom> axioms : sources)
+                for (OWLAxiom ax : axioms) collect.duplicateObject(ax);
+            int k = 0;
+            while (literals.contains(generated + stampText(k))) k++;
+            stamp = stampText(k);
+        }
+
+        static String stampText(int k) { return "<time of parsing" + (k == 0 ? "" : " " + k) + ">"; }
 
         static boolean isString(OWLAnnotationValue v) {
             return v instanceof OWLLiteral && !((OWLLiteral) v).hasLang()
@@ -378,7 +400,7 @@ public class GeMoOracle {
                     String text = isString(g.getValue()) ? ((OWLLiteral) g.getValue()).getLiteral() : null;
                     if (g.getProperty().isComment() && g.getAnnotations().isEmpty() && text != null
                         && text.startsWith(generated) && isTime(text.substring(generated.length()))) {
-                        OWLLiteral fixed = df.getOWLLiteral(generated + STAMP, ((OWLLiteral) g.getValue()).getDatatype());
+                        OWLLiteral fixed = df.getOWLLiteral(generated + stamp, ((OWLLiteral) g.getValue()).getDatatype());
                         a = df.getOWLAnnotation(a.getProperty(), a.getValue(),
                                                 Collections.singleton(df.getOWLAnnotation(g.getProperty(), fixed)));
                         changed = true;
@@ -601,6 +623,19 @@ public class GeMoOracle {
          *       ones are mapped exactly onto open, and every other individual of items[j] is
          *       mapped outside open (already renamed ones are, as open is not in bwd; later ones
          *       get images not in bwd at that time, and open is in bwd by then).
+         *   (5) contexts (see context): every renamed individual a of items[j] has the same
+         *       context in items[j] as fwd(a) in c; the individuals of items[j] in pending have
+         *       the same multiset of contexts as those of c in open; and the other individuals
+         *       of items[j] (neither renamed nor pending) the same multiset as the individuals
+         *       of c neither in bwd nor in open. Proof: m is a bijection from the individuals of
+         *       items[j] onto those of c, so context(m(items[j]), m(a)) = context(items[j], a)
+         *       (replacing m(a) by one placeholder and every other m(x), x != a, by the other
+         *       gives what replacing a and x gives); m maps the pending ones onto c's in open
+         *       (4), and the others not renamed onto c's individuals neither in open nor in bwd
+         *       (by (3) c's individuals in bwd are the images of the renamed ones of items[j]).
+         *       (5) refines the counts of (4); e.g. one individual distinguished by its
+         *       annotation in two axioms of RES that can only go to different individuals in O
+         *       is detected before its interchangeable companions are permuted.
          * Computed only once a complete renaming has been found (best <= items.size()), as the
          * bound can only cut branches against a best count.
          */
@@ -618,20 +653,48 @@ public class GeMoOracle {
                     List<OWLAnonymousIndividual> theirs = anons(oList.get(ci));
                     if (theirs.size() != mine.size()) continue;
                     boolean ok = true;
+                    OWLAxiom c = oList.get(ci);
                     Set<OWLAnonymousIndividual> theirSet = new HashSet<>(theirs);
                     for (OWLAnonymousIndividual a : mine)
-                        if (fwd.containsKey(a) && !theirSet.contains(fwd.get(a))) { ok = false; break; }
+                        if (fwd.containsKey(a) && (!theirSet.contains(fwd.get(a))
+                                                   || !context(items.get(j), a).equals(context(c, fwd.get(a))))) {
+                            ok = false;
+                            break;
+                        }
                     int inOpen = 0;
                     for (OWLAnonymousIndividual b : theirs) {
                         if (!ok) break;
                         if (bwd.containsKey(b) && !mineSet.contains(bwd.get(b))) ok = false;
                         if (open.contains(b)) inOpen++;
                     }
-                    if (ok && inOpen == inPending) { possible = true; break; }
+                    if (ok && inOpen == inPending && sameContexts(items.get(j), mine, c, theirs, pending, open)) {
+                        possible = true;
+                        break;
+                    }
                 }
                 if (!possible) n++;
             }
             return n;
+        }
+
+        /**
+         * Condition (5) of lowerBound for the individuals not renamed: the multisets of the
+         * contexts of mine in pending and of theirs in open are equal, and so are those of the
+         * other individuals of mine not in fwd and of theirs not in bwd.
+         */
+        private boolean sameContexts(OWLAxiom ax, List<OWLAnonymousIndividual> mine, OWLAxiom c,
+                                     List<OWLAnonymousIndividual> theirs, Set<OWLAnonymousIndividual> pending,
+                                     Set<OWLAnonymousIndividual> open) {
+            Map<OWLAxiom, Integer> inPending = new HashMap<>(), later = new HashMap<>();
+            for (OWLAnonymousIndividual a : mine)
+                if (pending.contains(a)) inPending.merge(context(ax, a), 1, Integer::sum);
+                else if (!fwd.containsKey(a)) later.merge(context(ax, a), 1, Integer::sum);
+            for (OWLAnonymousIndividual b : theirs)
+                if (open.contains(b)) inPending.merge(context(c, b), -1, Integer::sum);
+                else if (!bwd.containsKey(b)) later.merge(context(c, b), -1, Integer::sum);
+            for (int v : inPending.values()) if (v != 0) return false;
+            for (int v : later.values()) if (v != 0) return false;
+            return true;
         }
 
         /** The axiom with the individual a replaced by one placeholder and all others by another. */

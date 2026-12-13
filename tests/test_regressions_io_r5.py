@@ -91,7 +91,22 @@ def test_oracle_keeps_user_annotations_that_look_generated(oracle_classes, tmp_p
     assert run_oracle(oracle_classes, o, dm, sig) == (1, 1, False)
 
 
-def test_oracle_ignores_only_the_parse_time_of_generated_axioms(oracle_classes, tmp_path):
+def pin_java_locale(monkeypatch):
+    """The JVMs of the test (GeMo's and the oracle's) format times in one known locale (en-US),
+    whatever the locale of the machine (the default SimpleDateFormat of the JVM is that of the
+    locale: e.g. 13.12.26, 06:59 in German)."""
+    flags = "-Duser.language=en -Duser.country=US -Duser.language.format=en -Duser.country.format=US"
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", (os.environ.get("JAVA_TOOL_OPTIONS", "") + " " + flags).strip())
+
+
+def other_time(stamp):
+    """Another valid time in the same format as stamp: the minutes changed."""
+    m = list(re.finditer(r"(\d{1,2}):(\d{2})", stamp))[-1]
+    return stamp[:m.start(2)] + "%02d" % ((int(m.group(2)) + 1) % 60) + stamp[m.end(2):]
+
+
+def test_oracle_ignores_only_the_parse_time_of_generated_axioms(oracle_classes, tmp_path, monkeypatch):
+    pin_java_locale(monkeypatch)
     # io-api-plugin#11 / #18 of round 4: the OWL API replaces DisjointClasses(A A) by
     # DisjointClasses(owl:Thing A) with a nested comment holding the time of parsing
     o = write(tmp_path / "o.owl", "Ontology(\n DisjointClasses(<urn:A> <urn:A>)\n SubClassOf(<urn:B> <urn:A>)\n)\n")
@@ -100,7 +115,7 @@ def test_oracle_ignores_only_the_parse_time_of_generated_axioms(oracle_classes, 
     assert result.status == "ok"
     dm = result.deductive_module
     stamp = re.search(r'https://github.com/owlcs/owlapi/ on ([^"]*)"', dm).group(1)
-    other = "1/2/03, 4:05" + stamp[stamp.index(":") + 3:]   # another valid time, same format
+    other = other_time(stamp)   # another valid time, same format
     line = next(l for l in dm.split("\n") if l.startswith("DisjointClasses"))
     cases = {"same": (dm, (0, 0)),
              "other time": (dm.replace(stamp, other), (0, 0)),

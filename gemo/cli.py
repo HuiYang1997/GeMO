@@ -11,6 +11,7 @@ ontology's signature (concept name if the ontology has such a class, else role n
 them in time (e.g. a named pipe without a reader) makes the run a time-out (exit code 3).
 """
 import argparse
+import collections
 import errno
 import io
 import json
@@ -20,10 +21,11 @@ import os
 import signal
 import stat
 import sys
+import threading
 import time
 
 from . import __version__
-from .api import compute_general_module
+from .api import MAX_TIMEOUT, compute_general_module
 
 
 def _destination(value):
@@ -37,8 +39,9 @@ def _timeout(value):
         t = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
-    if not math.isfinite(t) or t < 0:
-        raise argparse.ArgumentTypeError(f"must be a finite number of seconds >= 0 (0: no limit), not {value!r}")
+    if not math.isfinite(t) or not 0 <= t <= MAX_TIMEOUT:
+        raise argparse.ArgumentTypeError(f"must be a number of seconds from 0 to {MAX_TIMEOUT:.0f} (0: no limit), "
+                                         f"not {value!r}")
     return t
 
 
@@ -50,6 +53,7 @@ class _Parser(argparse.ArgumentParser):
 
     def error(self, message):
         if _stderr_is_an_input_argument(sys.argv[1:] if self.argv is None else self.argv):
+            getattr(sys.stderr, "silence", lambda: None)()   # (the _Diagnostics of main)
             _silence_fd(2)
             self.exit(2)
         super().error(message)
@@ -158,14 +162,17 @@ def _input_identity(path):
 
 
 def _stderr_identity():
-    """Identity of the standard error if it is a regular file (where the diagnostics go, which
-    would corrupt an output or an input of the same file), else None."""
+    """Identity of the standard error unless it is a character device (a terminal, /dev/null,
+    which may take several outputs) or unavailable: a regular file (which an output or the
+    diagnostics would corrupt, and which may be an input), or a pipe, FIFO or socket (which an
+    output must not share with the diagnostics, e.g. --summary - with 2>&1); else None."""
     try:
         fd = sys.stderr.fileno()
         st = os.fstat(fd)
     except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
         return None
-    return _key(st)[0] if stat.S_ISREG(st.st_mode) else None
+    key, shareable = _key(st)
+    return None if shareable else key
 
 
 def _silence_fd(fd):
@@ -178,31 +185,125 @@ def _silence_fd(fd):
         pass
 
 
+class _Writer:
+    """Writes to a descriptor that can block (a pipe, FIFO, terminal or socket) from a daemon
+    thread, so that its callers never wait past a deadline (time.monotonic()): put() queues data
+    (waiting, until the deadline, while more than limit bytes are queued), drain() waits until
+    everything queued is written. Nothing is begun once the deadline is reached; a write in
+    progress then (blocked on a pipe that nobody reads) is abandoned with its thread. This also
+    holds where select has no poll (Windows), and if another writer of the same pipe takes the
+    space that a poll found."""
+
+    CHUNK = 1 << 16
+
+    def __init__(self, fd, deadline, limit=1 << 22):
+        self.fd, self.deadline, self.limit = fd, deadline, limit
+        self.queue, self.size = collections.deque(), 0
+        self.error = None   # the OSError of a failed write
+        self.expired = False
+        self.cond = threading.Condition()
+        threading.Thread(target=self._run, name="gemo-writer", daemon=True).start()
+
+    def _left(self):
+        return self.deadline - time.monotonic()
+
+    def put(self, data):
+        """False if the data cannot be queued in time (or an earlier write failed)."""
+        if not len(data):
+            return not self._failed()
+        with self.cond:
+            while self.size and self.size + len(data) > self.limit and not self._failed():
+                if self._left() <= 0:
+                    return False
+                self.cond.wait(min(self._left(), 1.0))
+            if self._failed() or self._left() <= 0:
+                return False
+            self.queue.append(memoryview(data))
+            self.size += len(data)
+            self.cond.notify_all()
+            return True
+
+    def drain(self):
+        """True once everything queued is written; False if the deadline is reached first.
+        OSError if a write failed."""
+        with self.cond:
+            while self.size and not self._failed() and self._left() > 0:
+                self.cond.wait(min(self._left(), 1.0))
+            if self.error is not None:
+                raise self.error
+            return not self.size
+
+    def _failed(self):
+        return self.error is not None or self.expired
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while not self.queue:
+                    self.cond.wait()
+                data = self.queue[0]
+            n = 0
+            try:
+                if self._left() <= 0:
+                    with self.cond:
+                        self.expired = True
+                        self.cond.notify_all()
+                    return
+                n = os.write(self.fd, data[:self.CHUNK]) or 0
+            except BlockingIOError:   # a non-blocking descriptor that is full
+                time.sleep(0.01)
+            except OSError as e:
+                with self.cond:
+                    self.error = e
+                    self.cond.notify_all()
+                return
+            with self.cond:
+                if n:
+                    self.queue[0] = data = data[n:]
+                    self.size -= n
+                    if not len(data):
+                        self.queue.popleft()
+                    self.cond.notify_all()
+
+
 class _Diagnostics:
     """The standard error of the command (sys.stderr and the logging handler write here).
 
-    * buffer_until_known(): if the standard error is a regular file, it might be a document of the input,
-      known only once the input is read (2>>imported.owl): the diagnostics are kept (in memory,
-      then in a temporary file if they grow large, e.g. the trace of -v) until release() (they
-      are written then) or silence() (dropped, and the descriptor is pointed to the null
-      device).
-    * deadline (time.monotonic(), the time limit plus SUMMARY_GRACE): a diagnostic waits until
-      the standard error can take it (a full pipe, a stopped terminal) at most until the
-      deadline, and after it is written only as far as it can be without waiting; what cannot
-      be written in time is dropped, and so is every later diagnostic. Without a deadline (no
-      time limit) the writes block as usual."""
+    * If the standard error is a regular file, it might be a document of the input (2>>imported.owl),
+      known only once the input is read: the diagnostics are held back from the start (before the
+      arguments are parsed; in memory, then in a temporary file if they grow large, e.g. the trace
+      of -v). confirm(): the file is known to be no document of the input, they are written.
+      release(): the run ends without knowing (a usage error, a missing file, a time-out before
+      the imports closure was read, a signal, an exception): they are written only if the file was
+      empty when the run started (2>log: it holds nothing that they could corrupt), else they are
+      dropped and the descriptor is pointed to the null device (silence()), so that nothing (not
+      even a traceback) can reach a file that may be an input.
+    * deadline (time.monotonic(), the time limit plus SUMMARY_GRACE): a diagnostic for a standard
+      error that can block (a pipe, terminal, socket) is written by a _Writer: the run never
+      waits for it (unless more than 4 MiB are queued) and what cannot be written by the deadline
+      is dropped, with every later diagnostic (close() waits for the rest until the deadline).
+      Without a deadline (no time limit) the writes block as usual.
+    * A standard error that is not available (closed, sys.stderr None) takes nothing."""
 
     def __init__(self, stream):
         self.stream = stream
         self.deadline = None
-        self.pending = None   # a temporary text file while buffering
-        self.dead = False
+        self.pending = None   # a temporary file while holding back
+        self.dead = stream is None
+        self.safe = False     # the standard error is known to be no document of the input
+        self.writer, self.lock = None, threading.Lock()
+        self.fd, self.regular, self.initially_empty = None, False, True
         try:
-            self.fd = stream.fileno()
+            fd = stream.fileno()
             stream.flush()
+            st = os.fstat(fd)
+            self.fd, self.regular, self.initially_empty = fd, stat.S_ISREG(st.st_mode), st.st_size == 0
         except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-            self.fd = None
+            pass
         self.encoding = getattr(stream, "encoding", None) or "utf-8"
+        if self.regular and not self.dead:
+            import tempfile
+            self.pending = tempfile.SpooledTemporaryFile(max_size=1 << 23)
 
     def writable(self):
         return True
@@ -229,21 +330,26 @@ class _Diagnostics:
     def flush(self):
         pass
 
-    def buffer_until_known(self):
-        if not self.dead and self.pending is None:
-            import tempfile
-            self.pending = tempfile.SpooledTemporaryFile(max_size=1 << 23)
+    def confirm(self):
+        """The standard error is no document of the input: write what was held back."""
+        self.safe = True
+        self.release()
 
     def release(self):
+        """End of the holding back (see the class)."""
         pending, self.pending = self.pending, None
-        if pending is not None:
-            with pending:
-                pending.seek(0)
-                import codecs
-                decoder = codecs.getincrementaldecoder("utf-8")("surrogatepass")
-                for chunk in iter(lambda: pending.read(1 << 16), b""):
-                    self.write(decoder.decode(chunk))
-                self.write(decoder.decode(b"", final=True))
+        if pending is None:
+            return
+        with pending:
+            if not (self.safe or self.initially_empty):
+                self.silence()
+                return
+            pending.seek(0)
+            import codecs
+            decoder = codecs.getincrementaldecoder("utf-8")("surrogatepass")
+            for chunk in iter(lambda: pending.read(1 << 16), b""):
+                self.write(decoder.decode(chunk))
+            self.write(decoder.decode(b"", final=True))
 
     def silence(self):
         if self.pending is not None:
@@ -252,31 +358,29 @@ class _Diagnostics:
         if self.fd is not None:
             _silence_fd(self.fd)
 
+    def close(self):
+        """At the end of the run: release(), then wait (until the deadline) for the writer."""
+        self.release()
+        if self.writer is not None and not self.dead:
+            try:
+                self.writer.drain()
+            except OSError:
+                pass
+        self.dead = True
+
     def _emit(self, text):
-        import select
-        if self.fd is None or self.deadline is None or not hasattr(select, "poll"):
+        if self.fd is None or self.deadline is None or self.regular:
             try:
                 self.stream.write(text)
                 self.stream.flush()
-            except (OSError, ValueError):
+            except (AttributeError, OSError, ValueError):
                 self.dead = True
             return
-        data = memoryview(text.encode(self.encoding, "backslashreplace"))
-        poll = select.poll()
-        poll.register(self.fd, select.POLLOUT)
-        done = 0
-        try:
-            while done < len(data):
-                left = self.deadline - time.monotonic()
-                if not poll.poll(max(0, math.ceil(left * 1000))):
-                    self.dead = True   # not writable in time: drop this and every later diagnostic
-                    return
-                try:   # at most PIPE_BUF bytes: a pipe that polls writable takes them without blocking
-                    done += os.write(self.fd, data[done:done + getattr(select, "PIPE_BUF", 512)]) or 0
-                except BlockingIOError:
-                    pass
-        except OSError:
-            self.dead = True
+        with self.lock:   # (the worker threads of the run log too)
+            if self.writer is None:
+                self.writer = _Writer(self.fd, self.deadline)
+        if not self.writer.put(text.encode(self.encoding, "backslashreplace")):
+            self.dead = True   # not writable in time: drop this and every later diagnostic
 
 
 def _destinations(args):
@@ -306,12 +410,12 @@ def _summary_deadline(deadline):
 
 def main(argv=None):
     real_stderr = sys.stderr
-    diag = _Diagnostics(real_stderr)
+    diag = _Diagnostics(real_stderr)   # (holds the diagnostics back from here on, see there)
     sys.stderr = diag
     try:
         return _main(argv, diag)
     finally:
-        diag.release()
+        diag.close()
         sys.stderr = real_stderr
         for handler in logging.getLogger().handlers:   # (basicConfig of a run in this process)
             if getattr(handler, "stream", None) is diag:
@@ -326,30 +430,31 @@ def _main(argv, diag):
     deadline = None if not args.timeout else started + args.timeout
     diag.deadline = None if deadline is None else deadline + SUMMARY_GRACE
     inputs = [args.ontology, args.signature]
-    keys = {_input_identity(p) for p in inputs}   # the input files as they are now
+    # the identities that no output may have: input_keys (the input files, and once they are
+    # read the documents of the imports closure as read), and err (the standard error)
+    input_keys = {_input_identity(p) for p in inputs}   # the input files as they are now
     err = _stderr_identity()
-    if err is not None and err in _protected(keys, inputs):
+    if err is not None and err in _protected(input_keys, inputs):
         # 2>>O.owl: no diagnostic may be appended to an input file
         diag.silence()
         if args.summary is not None:
-            _write_summary(args.summary, {"status": "error", "message": "the standard error is one of the input files"},
-                           keys | {err}, inputs, exclusive=True, deadline=_summary_deadline(deadline))
+            if not _write_summary(args.summary, {"status": "error",
+                                                 "message": "the standard error is one of the input files"},
+                                  input_keys | {err}, inputs, exclusive=True, deadline=_summary_deadline(deadline)):
+                return 1
         return 2
+    keys = input_keys | ({err} if err is not None else set())
     dests = [d for _, d in _destinations(args)]
     ids = [key for key, shareable in map(_identity, dests) if not shareable]
     if len(ids) != len(set(ids)) or dests.count(STDOUT) > 1:
         parser.error("output, --deductive-module, --general-module and --summary must be different destinations")
-    conflict = _input_conflict(args, keys, inputs)
+    conflict = _input_conflict(args, input_keys, inputs)
     if conflict:
         parser.error("an output destination is one of the input files: " + " ".join(f"{n} {d}" for n, d in conflict))
     conflict = [(n, d) for n, d in _destinations(args) if err is not None and _identity(d)[0] == err]
     if conflict:
         parser.error("an output destination is the file of the standard error, where the diagnostics go: "
                      + " ".join(f"{n} {d}" for n, d in conflict))
-    if err is not None:
-        keys.add(err)
-        # it may be an imported document (known once the input is read): diagnostics wait
-        diag.buffer_until_known()
     logging.basicConfig(stream=sys.stderr, level=logging.DEBUG if args.verbose else logging.WARNING,
                         format="%(message)s")
     # on SIGTERM (e.g. cancellation by the Protege plugin) exit through the normal clean-up,
@@ -369,11 +474,13 @@ def _main(argv, diag):
             workspace=args.keep_workspace,
             keep_workspace=args.keep_workspace is not None)
     except (FileNotFoundError, ValueError) as e:
+        # the documents of the input are not known: the diagnostics held back are dropped
+        # unless the standard error was empty (see _Diagnostics), an existing file is not
+        # overwritten by the summary
         diag.release()
         message = f"file not found: {e}" if isinstance(e, FileNotFoundError) else str(e)
         print(f"gemo: {message}", file=sys.stderr)
         if args.summary is not None:
-            # the documents of the input are not known: an existing file is not overwritten
             _write_summary(args.summary, {"status": "error", "message": message},
                            keys, inputs, exclusive=True, deadline=_summary_deadline(deadline))
         return 1
@@ -384,9 +491,10 @@ def _main(argv, diag):
     # The input files are also protected by their identities when they were read (an input moved
     # in the meantime, e.g. onto an output path, is still refused).
     inputs = inputs + list(result.input_documents)
-    keys |= {("file",) + tuple(i) for i in result.input_identities}
+    input_keys |= {("file",) + tuple(i) for i in result.input_identities}
+    keys |= input_keys
     exclusive = not result.input_documents_complete
-    if err is not None and err in _protected(keys - {err}, inputs):
+    if err is not None and err in _protected(input_keys, inputs):
         # the standard error is a document of the input: the diagnostics are dropped
         diag.silence()
         result.status = "error"
@@ -394,7 +502,10 @@ def _main(argv, diag):
         if args.summary is not None:
             _write_summary(args.summary, result.summary(), keys, inputs, exclusive, _summary_deadline(deadline))
         return 1
-    diag.release()
+    if exclusive:
+        diag.release()   # not known to be no document of the input: see _Diagnostics
+    else:
+        diag.confirm()
 
     if result.workspace:
         print(f"gemo: intermediate files kept in {result.workspace}", file=sys.stderr)
@@ -464,75 +575,94 @@ def _write_summary(path, summary, keys, inputs, exclusive, deadline, written=())
 def _publish(items, keys, inputs, exclusive, deadline, written=None):
     """Write the texts of items [(option, destination, text)], UTF-8 encoded, as one step.
 
-    Every destination is first opened without truncating it and the open file is checked (so
-    that a destination replaced after the checks of main, e.g. by a symbolic link to an input,
-    is still refused): it must not be one of the input files (identities keys, or the current
-    identities of the paths inputs), one of the files written (written), nor (exclusive) an
-    existing regular file (for the standard output, which the shell has opened: a non-empty
-    one). Only then are the files truncated and written. deadline (time.monotonic()): nothing
-    is opened, truncated or written once it is reached, and opening a named pipe or writing to
-    a pipe, terminal or socket stops when it is reached (_WriteTimeout). If writing fails, the
-    files created for this call and not completely written are removed. written (a list) gets
-    the identity of every destination as soon as it is opened and checked, also if a later step
-    fails, so that the caller can protect them (e.g. from an error summary). Returns written."""
+    Every destination is first opened and checked: an existing one (a file, a named pipe, a
+    device, the standard output) is opened without truncating it and the open file is checked
+    (so that a destination replaced after the checks of main, e.g. by a symbolic link to an
+    input, is still refused): it must not be one of the input files (identities keys, or the
+    current identities of the paths inputs), one of the files written (written), nor (exclusive)
+    an existing regular file (for the standard output, which the shell has opened: a non-empty
+    one). A destination that does not exist (or a symbolic link to a missing file: the file it
+    names) is written to a new private file next to it, which is published under the
+    destination's name only once it is completely written, and only if that name is still free
+    (a hard link, which never replaces a file; see _link_new): a file that another program
+    creates there meanwhile is never replaced, and a failed or timed-out write never leaves an
+    empty or partial result, nor removes a file that the run did not create. Only once every
+    destination is checked are the files truncated and written, in order. deadline
+    (time.monotonic()): nothing is opened, truncated or written once it is reached, and opening
+    a named pipe or writing to a pipe, terminal or socket stops when it is reached
+    (_WriteTimeout). written (a list) gets the identity of every destination that holds (or may
+    hold) a result of this call when it returns or fails: the existing ones opened, and the new
+    ones published (not those discarded), so that the caller can protect them (e.g. from an error
+    summary). Returns written."""
     if written is None:
         written = []
     protected = _protected(keys, inputs) | set(written)
-    opened = []   # [option, destination, fd, own, created, regular, key, text]
+    opened = []   # _Destination
     try:
         for name, dest, text in items:
-            fd, own, created = _open(dest, exclusive, deadline)
-            opened.append([name, dest, fd, own, created, False, None, text])
-            if fd < 0:   # a replaced sys.stdout without a descriptor
+            d = _open(name, dest, exclusive, deadline)
+            d.text = text
+            opened.append(d)
+            if d.fd < 0:   # a replaced sys.stdout without a descriptor
                 continue
-            st = os.fstat(fd)
+            st = os.fstat(d.fd)
             key, shareable = _key(st)
-            regular = stat.S_ISREG(st.st_mode)
-            opened[-1][5:7] = [regular, None if shareable else key]
+            d.regular = stat.S_ISREG(st.st_mode)
+            if d.temp is not None:   # a new private file: a fresh identity
+                d.key = key
+                continue
             if key in protected:
                 raise _Refused(f"{name} {dest} is one of the input files or another output")
-            if exclusive and regular and not created and (own or st.st_size > 0):
-                raise _Refused(f"{name} {dest} exists" + ("" if own else " (a non-empty file)")
+            if exclusive and d.regular and (d.own or st.st_size > 0):
+                raise _Refused(f"{name} {dest} exists" + ("" if d.own else " (a non-empty file)")
                                + ", and not every document of the input is known (the run stopped before "
                                "the input was read, or an imported document could not be located): "
                                "it is not overwritten")
             if not shareable:
                 protected.add(key)
-                written.append(key)
-    except BaseException:
-        for name, dest, fd, own, created, regular, key, text in opened:
-            if created:
-                _remove_created(dest, fd)
-            if own:
-                os.close(fd)
-        raise
-    complete = set()   # indices of the destinations completely written
-    try:
-        for i, (name, dest, fd, own, created, regular, key, text) in enumerate(opened):
-            _check_deadline(deadline, f"before writing {name} {dest}")
-            if own and regular:
-                os.ftruncate(fd, 0)
+                d.key = key
+                written.append(key)   # (it may be truncated from here on)
+        for d in opened:
+            _check_deadline(deadline, f"before writing {d.name} {d.dest}")
+            if d.own and d.regular and d.temp is None:
+                os.ftruncate(d.fd, 0)
             try:
-                _write_all(fd, text.encode("utf-8") if fd >= 0 else text, regular, deadline)
+                _write_all(d.fd, d.text.encode("utf-8") if d.fd >= 0 else d.text, d.regular, deadline)
             except _WriteTimeout:
-                raise _WriteTimeout(f"time limit reached while writing {name} {dest}")
+                raise _WriteTimeout(f"time limit reached while writing {d.name} {d.dest}")
             except BaseException:
-                if not own:
-                    _silence_stdout(fd)
+                if not d.own:
+                    _silence_stdout(d.fd)
                 raise
-            complete.add(i)
-    except BaseException:
-        # (time-out, write error, ...): the files created for this call that were not
-        # completely written (still empty, or truncated) are not left behind as results
-        for i, (name, dest, fd, own, created, regular, key, text) in enumerate(opened):
-            if created and i not in complete:
-                _remove_created(dest, fd)
-        raise
+            if d.temp is not None:
+                d.close()   # (before it is linked and its private name removed: Windows)
+                _link_new(d.temp, d.target, f"{d.name} {d.dest}")
+                d.temp = None
+                written.append(d.key)
     finally:
-        for name, dest, fd, own, created, regular, key, text in opened:
-            if own:
-                os.close(fd)
+        for d in opened:
+            d.close()
+            if d.temp is not None:   # a private file not published
+                try:
+                    os.unlink(d.temp)
+                except OSError:
+                    pass
     return written
+
+
+class _Destination:
+    """An output opened by _open: descriptor fd (-1: a replaced sys.stdout without one), own (fd
+    was opened here), temp (the private new file that fd is, to be published as target), key
+    (its identity, unless shareable)."""
+
+    def __init__(self, name, dest, fd, own, temp=None, target=None):
+        self.name, self.dest, self.fd, self.own, self.temp, self.target = name, dest, fd, own, temp, target
+        self.regular, self.key, self.text = False, None, None
+
+    def close(self):
+        if self.own and self.fd >= 0:
+            fd, self.fd, self.own = self.fd, -1, False
+            os.close(fd)
 
 
 def _check_deadline(deadline, what):
@@ -540,10 +670,11 @@ def _check_deadline(deadline, what):
         raise _WriteTimeout(f"time limit reached {what}")
 
 
-def _open(dest, exclusive, deadline):
-    """(descriptor, own, created) of a destination, opened for writing without truncation; -1
-    for a replaced sys.stdout without a descriptor. A named pipe without a reader is waited for
-    until the deadline."""
+def _open(name, dest, exclusive, deadline):
+    """The _Destination of an output, opened for writing without truncation: the standard
+    output, an existing file (a named pipe without a reader is waited for until the deadline),
+    or, if dest does not exist (or is a symbolic link to a missing file), a new private file in
+    the directory of the file to be created."""
     _check_deadline(deadline, f"before opening {dest}")
     if dest == STDOUT:
         fd = _stdout_fd()
@@ -553,76 +684,89 @@ def _open(dest, exclusive, deadline):
             if fd is not None:
                 _silence_stdout(fd)
             raise
-        return (fd if fd is not None else -1), False, False
+        return _Destination(name, dest, fd if fd is not None else -1, False)
     flags = os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
     if deadline is not None:
         flags |= getattr(os, "O_NONBLOCK", 0)
     while True:
         try:
-            try:
-                return os.open(dest, flags | os.O_CREAT | os.O_EXCL, 0o666), True, True
-            except FileExistsError:   # (or a symbolic link, possibly dangling)
-                return os.open(dest, flags | os.O_CREAT, 0o666), True, False
+            return _Destination(name, dest, os.open(dest, flags), True)
+        except FileNotFoundError:
+            break
         except OSError as e:
             if e.errno != errno.ENXIO or deadline is None:   # ENXIO: a named pipe without a reader
                 raise
             if time.monotonic() >= deadline:
                 raise _WriteTimeout(f"time limit reached while waiting for a reader of {dest}")
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    # a new file (for a dangling symbolic link: the missing file that it names)
+    target = os.path.realpath(dest) if os.path.islink(dest) else dest
+    import secrets
+    while True:
+        temp = os.path.join(os.path.dirname(target), f".gemo-{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                         | getattr(os, "O_CLOEXEC", 0), 0o666)
+            return _Destination(name, dest, fd, True, temp, target)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            raise OSError(e.errno, e.strerror, dest) from None
 
 
-def _remove_created(path, fd):
-    """Remove the file created for an output that is then not written, if path still names it."""
+def _link_new(temp, target, what):
+    """Publish the private file temp under the name target, which must still be free: a hard
+    link never replaces a file (_Refused if one was created there meanwhile; temp is then
+    removed by the caller). Without hard links (e.g. a FAT file system): rename, which does not replace a
+    file on Windows; elsewhere only a file created between its check and the rename could be
+    replaced."""
     try:
-        if _key(os.stat(path))[0] == _key(os.fstat(fd))[0]:
-            os.unlink(path)
-    except OSError:
+        os.link(temp, target)
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        return
+    except FileExistsError:
+        raise _Refused(f"{what}: {target} was created by another program meanwhile; it is not overwritten")
+    except (OSError, AttributeError):   # no hard links on this file system
         pass
+    if os.path.lexists(target):
+        raise _Refused(f"{what}: {target} was created by another program meanwhile; it is not overwritten")
+    try:
+        os.rename(temp, target)
+    except FileExistsError:
+        raise _Refused(f"{what}: {target} was created by another program meanwhile; it is not overwritten")
 
 
 def _write_all(fd, data, regular, deadline):
     """Write all of data to the descriptor (os.write may write less, or nothing if the descriptor
-    is non-blocking and full). For a non-regular file with a deadline, wait (poll) until it can
-    take data and write at most PIPE_BUF bytes at a time, so that no write blocks past it."""
+    is non-blocking and full). To a descriptor that can block (not a regular file) with a
+    deadline: by a _Writer, so that no write keeps the run past the deadline."""
     if fd < 0:   # a replaced sys.stdout without a descriptor
         sys.stdout.write(data)
         sys.stdout.flush()
         return
-    import select
-    poll = select.poll() if hasattr(select, "poll") and not regular else None
-    if poll is not None:
-        poll.register(fd, select.POLLOUT)
-    wait = poll is not None and deadline is not None
+    if deadline is not None and not regular:
+        if time.monotonic() >= deadline:
+            raise _WriteTimeout()
+        writer = _Writer(fd, deadline, limit=len(data))
+        if not writer.put(data) or not writer.drain():
+            raise _WriteTimeout()
+        return
     view, done = memoryview(data), 0
-    chunk = getattr(select, "PIPE_BUF", 512) if wait and not _non_blocking(fd) else 1 << 20
     while done < len(view):
-        # nothing is written once the deadline is reached, also to a descriptor that is writable
+        # nothing is written once the deadline is reached
         if deadline is not None and time.monotonic() >= deadline:
             raise _WriteTimeout()
-        if wait:
-            if not poll.poll(max(0, math.ceil((deadline - time.monotonic()) * 1000))):
-                continue
-            if time.monotonic() >= deadline:
-                raise _WriteTimeout()
         try:
-            n = os.write(fd, view[done:done + chunk])
+            n = os.write(fd, view[done:done + (1 << 20)])
         except BlockingIOError:
             n = 0
-        if n is None or n == 0:
-            if poll is None:
-                time.sleep(0.01)
-            elif not wait:
-                poll.poll()
+        if not n:
+            time.sleep(0.01)
             continue
         done += n
-
-
-def _non_blocking(fd):
-    try:
-        import fcntl
-        return bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK)
-    except (ImportError, OSError, AttributeError):
-        return False
 
 
 def _silence_stdout(fd):

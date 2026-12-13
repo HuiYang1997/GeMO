@@ -92,7 +92,17 @@ public final class ProcessRunner {
                 k.join();
             }
         } catch (InterruptedException e) {
+            // the process tree is stopped before the interruption is passed on (the caller then
+            // removes the run's files): cancel() stops it in its own thread, waited for here
             cancel();
+            Thread k = killer;
+            while (k != null && k.isAlive()) {
+                try {
+                    k.join();
+                } catch (InterruptedException again) {
+                    // keep waiting; the interruption is passed on below
+                }
+            }
             throw e;
         }
         return new Result(p.exitValue(), cancelled.get(), timedOut);

@@ -115,7 +115,7 @@ def take_snapshot(ontology_path, signature_path, workspace, timeout=None, check=
             if line.strip():
                 kind, name = line.rstrip("\n").split("\t")
                 (classes if kind == 'C' else roles).add(_unhex(name))
-    documents, complete, identities, root = read_documents(workspace)
+    documents, complete, identities, root = read_documents(workspace, ontology_path)
     if aliases:
         LOGGER.warning("renamed %d name(s) that the clause format cannot represent: %s",
                        len(aliases), ", ".join(sorted(repr(o) for _, o in aliases.values())))
@@ -135,12 +135,18 @@ def snapshot_dir(workspace):
     return os.path.join(workspace, "snapshot")
 
 
-def read_documents(workspace):
+def read_documents(workspace, root_path=None):
     """(local files of the imports closure, whether that list is complete, {(st_dev, st_ino)} of
     these files as GemoTools found them, (st_dev, st_ino) of the root document it read or None),
     as written by GemoTools snapshot as soon as it has read the input; ([], False, set(), None)
     if it has not got that far. A list without its end record "E" (number of records) is
-    incomplete."""
+    incomplete, and so is a list with a file read whose identity is not known (GemoTools takes
+    it from the unix file attributes: none on Windows, or no file was there when the OWL API
+    read the document), as a moved document could not be recognised; except the root document
+    root_path (the ontology file, resolved): its identity was taken before it was read (see
+    compute_general_module), and if it was replaced before GemoTools read it, the file read is
+    at its path. So on Windows a run whose ontology imports local files never counts its list
+    as complete (an existing file is then not overwritten, see the command line)."""
     documents, identities, root, complete, records, end = [], set(), None, True, 0, None
     try:
         with open(os.path.join(snapshot_dir(workspace), "documents.txt"), encoding="utf-8") as f:
@@ -160,9 +166,8 @@ def read_documents(workspace):
                     documents.append(_unhex(fields[1]))
                     if len(fields) == 4:
                         identities.add(_file_id(fields[2], fields[3]))
-                    elif os.name != "nt":
-                        # the file read has no known identity (it was not there when the OWL
-                        # API read the document): it cannot be protected if it is moved
+                    elif not _same_path(documents[-1], root_path):
+                        # the file read has no known identity: it cannot be protected if it is moved
                         complete = False
                 else:   # a document that may be a local file, at an unknown path
                     complete = False
@@ -174,6 +179,12 @@ def read_documents(workspace):
     if end != records:
         complete = False
     return documents, complete, identities, root
+
+
+def _same_path(path, root_path):
+    if root_path is None:
+        return False
+    return os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(root_path))
 
 
 def _file_id(dev, ino):
@@ -213,9 +224,13 @@ def _capture(path, identity, directory, name):
     whose file must be the one checked (identity): the run reads only the copy (GemoTools and
     the signature reader alike), so a replacement of the file during the run changes nothing,
     and the identity protected from the outputs is that of the file whose bytes were read."""
-    with open(path, "rb") as f:
+    # opened without waiting (O_NONBLOCK: a named pipe put in its place would block the open
+    # until a writer comes; it is refused at once) and checked before anything is read
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
+    with open(fd, "rb") as f:
         st = os.fstat(f.fileno())
-        if (st.st_dev, st.st_ino) != tuple(identity):
+        if (st.st_dev, st.st_ino) != tuple(identity) or not stat.S_ISREG(st.st_mode):
             raise RuntimeError(f"the file {path} was replaced before it was read")
         data = f.read()
     copy = os.path.join(directory, name)
@@ -224,17 +239,24 @@ def _capture(path, identity, directory, name):
     return copy
 
 
+# the largest time limit (seconds, about 11.5 days): every wait of the run (poll, the threads
+# of func_timeout, subprocess) must be able to take it (larger ones overflowed, e.g. 1e308 in
+# milliseconds); 0 means no limit
+MAX_TIMEOUT = 1e6
+
+
 def check_timeout(timeout):
     """The time limit in seconds as a float, or None for no limit (None or 0); ValueError unless
-    it is a finite number >= 0 (nan would never be reached)."""
+    it is a number from 0 to MAX_TIMEOUT (nan would never be reached)."""
     if timeout is None:
         return None
     try:
         value = float(timeout)
     except (TypeError, ValueError):
         raise ValueError(f"timeout must be a number of seconds, not {timeout!r}") from None
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"timeout must be a finite number of seconds >= 0 (0: no limit), not {timeout!r}")
+    if not math.isfinite(value) or not 0 <= value <= MAX_TIMEOUT:
+        raise ValueError(f"timeout must be a number of seconds from 0 to {MAX_TIMEOUT:.0f} (0: no limit), "
+                         f"not {timeout!r}")
     return value or None
 
 
@@ -348,7 +370,7 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
                 ChildProcesses.set_current(previous)
                 if run_dir and not result.input_documents:
                     # stopped before the snapshot was read: the documents, if the snapshot got that far
-                    documents, complete, identities, _ = read_documents(run_dir)
+                    documents, complete, identities, _ = read_documents(run_dir, ontology_path)
                     if documents:
                         result.input_documents = sorted(set(documents) | {ontology_path})
                         result.input_documents_complete = complete

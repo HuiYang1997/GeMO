@@ -540,16 +540,23 @@ public final class GemoPanel extends JPanel {
             docs.addAll(SafeSave.documents(mm().getOWLOntologyManager(), mm().getOntologies()));
             SafeSave.Document source = SafeSave.sourceDocument(target, docs);
             if (source != null) {
-                message("Not saved: " + target + " is the document " + source.path
-                        + " of an open ontology (or of the input of GeMo). Choose another file.");
+                message(source.path != null
+                        ? "Not saved: " + target + " is the document " + source.path
+                          + " of an open ontology (or of the input of GeMo). Choose another file."
+                        : "Not saved: the document " + source.iri + " of an open ontology (or of the input of GeMo)"
+                          + " may be a local file that cannot be located, so no existing file is replaced."
+                          + " Choose a new file.");
                 return;
             }
-            if (SafeSave.exists(target) && JOptionPane.showConfirmDialog(this, target + " exists. Replace it?",
+            // the replacement confirmed is bound to the file seen now: a file created or changed
+            // meanwhile is not replaced (see SafeSave.write)
+            SafeSave.FileState confirmed = SafeSave.state(target);
+            if (confirmed != null && JOptionPane.showConfirmDialog(this, target + " exists. Replace it?",
                     "GeMo", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
                 return;
             }
             try {
-                SafeSave.write(target, content.getBytes(StandardCharsets.UTF_8), docs);
+                SafeSave.write(target, content.getBytes(StandardCharsets.UTF_8), docs, confirmed);
             } catch (Exception e) {
                 message("Could not save: " + e.getMessage());
             }

@@ -110,8 +110,11 @@ def run_group(cmd, timeout, **kw):
         pass
 
     if not posix:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+        try:   # (bounded, and the root is killed below also if taskkill cannot run)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
         try:
             p.kill()   # (if taskkill could not)
         except OSError:
