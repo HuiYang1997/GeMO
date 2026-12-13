@@ -135,17 +135,19 @@ it copies, declarations included (a declaration that it does not reproduce is le
 copy of the input that GeMo works on must reproduce the logical content of every logical axiom
 of the input, otherwise the run fails.
 
-**Reproducibility.** The results do not depend on Python's string-hash seed (`PYTHONHASHSEED`)
-or on the order of the axioms in the input: the algorithm chooses between equally cheap proofs in
-a fixed order, and the snapshot of the input is written in a fixed axiom order, so repeated runs
-on the same input give byte-identical gm*, gm and dm (command line, Python API and plugin
-alike), with two exceptions. The clause-subsumption step after the forgetting is an optimisation
-with a time budget (10 seconds): a run in which it is used up (a very large clause set, a heavily
-loaded machine) keeps more clauses, and dm may then rest on other, equally correct, proofs. And
-when the OWL API repairs an axiom while parsing (e.g. `DisjointClasses(A A)`, read as
-`DisjointClasses(A owl:Thing)`), it annotates the repaired axiom with a comment that contains the
-time of parsing; dm copies such an axiom as the OWL API read it, with that annotation, so its
-time stamp differs between runs.
+**Reproducibility.** The results (gm*, gm, dm and the module statistics) do not depend on
+Python's string-hash seed (`PYTHONHASHSEED`), the order of the input axioms or the speed or
+load of the machine. GeMo sorts the axioms in the input snapshot and uses fixed iteration
+orders to record derivations and choose between equally cheap proofs. It limits optimisations
+by the amount of work done. For example, each clause-subsumption pass has a budget of
+50 million steps (`SUBSUMPTION_WORK_LIMIT`). GeMo never re-executes the interpreter. The only
+time limit on the computation is the user's `--timeout` (`timeout` in the Python API). A run
+that reaches it fails. Successful runs give byte-identical gm*, gm and dm (command line,
+Python API and plugin alike) with one exception. When the OWL API repairs an axiom while
+parsing (e.g. `DisjointClasses(A A)`, read as `DisjointClasses(A owl:Thing)`), it annotates
+the repaired axiom with a comment that contains the time of parsing. If the axiom is selected
+for dm, GeMo copies it as the OWL API read it, with that annotation, so its time stamp can
+differ between runs.
 
 ### Python API
 
