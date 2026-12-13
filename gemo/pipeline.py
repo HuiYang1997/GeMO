@@ -172,8 +172,9 @@ class traversalH(resolution):
 
     def step_r_Res(self, set_conjunctD):
         """rolE_Sigma(RI_Sigma(O)): add the clauses  not D_1 u ... u not D_n  of D_Sigma(O),
-        apply the r-Rule for the roles outside the signature up to a fixpoint, then delete
-        the clauses that still contain such roles."""
+        eliminate the roles outside the signature (the r-Rule closure without their literals,
+        computed by subH.eliminate_roles), then delete the clauses that still contain such
+        roles (none) and the added conflicts of excluded definers."""
         new_edges_id = set([])
         for conjunctD in set_conjunctD:
             # the empty conflict (top <= bot, a role isolation graph is inconsistent) is the
@@ -196,7 +197,7 @@ class traversalH(resolution):
         try:
             if frozenset() not in set_conjunctD:
                 # (with top <= bot, simplify deletes every other clause)
-                self.sub_H.r_Res(new_edges_id)
+                self.sub_H.eliminate_roles()
         except FunctionTimedOut:
             log('time out in r_Res')
             return False

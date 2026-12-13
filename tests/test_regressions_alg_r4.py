@@ -310,3 +310,34 @@ def test_d_prop_shares_premise_atom():
     assert len(atoms) == 1
     assert h.horn_coding.clauses[atoms[0]] == {frozenset(["sub:c0", "sub:c1", "sub:c2"])}
     assert sum(len(s) for v in h.horn_coding.clauses.values() for s in v) == before + 3
+
+
+# --- item 7 (role-isolation#7): role elimination by Davis-Putnam over the role literals --------
+
+def test_role_elimination_without_subsets(tmp_path):
+    # A <= E r.X_1 u ... u E r.X_n, B_i <= A r.(not X_i): the r-Rule closure built the subsets of
+    # the disjuncts; the elimination of the role literals needs 2n steps
+    n = 40
+    body = ["SubClassOf(:A ObjectUnionOf(" + " ".join(f"ObjectSomeValuesFrom(:r :X{i})" for i in range(n)) + "))"]
+    body += [f"SubClassOf(:B{i} ObjectAllValuesFrom(:r ObjectComplementOf(:X{i})))" for i in range(n)]
+    result = run(tmp_path, "\n".join(body), ["A"] + [f"B{i}" for i in range(n)])
+    expected = "SubClassOf(ObjectIntersectionOf(:A " + " ".join(f":B{i}" for i in range(n)) + ") owl:Nothing)"
+    assert axioms(result.gm_star) == axioms(full(expected))
+    assert n_axioms(result.deductive_module) == n + 1
+    assert result.seconds < 30
+
+
+def test_role_elimination_look_ahead(tmp_path):
+    # the constraint of the conflict D_X0 n ... n D_Xn (with E r.F) leads only to clauses
+    # subsumed by A0 n ... n An <= bot (doomed): not expanded into 2^n clauses
+    n = 18
+    body = [f"SubClassOf(ObjectIntersectionOf(:A{i} ObjectUnionOf(:B{i} :C{i})) ObjectAllValuesFrom(:r :X{i}))"
+            for i in range(n)]
+    body += ["SubClassOf(ObjectIntersectionOf(" + " ".join(f":X{i}" for i in range(n)) + ") owl:Nothing)",
+             "SubClassOf(ObjectIntersectionOf(" + " ".join(f":A{i}" for i in range(n)) + ") owl:Nothing)",
+             "SubClassOf(:H ObjectSomeValuesFrom(:r :F))"]
+    sig = [f"{c}{i}" for i in range(n) for c in "ABC"] + ["H", "F"]
+    result = run(tmp_path, "\n".join(body), sig)
+    expected = "SubClassOf(ObjectIntersectionOf(" + " ".join(f":A{i}" for i in range(n)) + ") owl:Nothing)"
+    assert axioms(result.gm_star) == axioms(full(expected))
+    assert result.seconds < 30

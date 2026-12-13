@@ -61,6 +61,9 @@ class subH(Hypergraph_ont):
         # role -> existential role literals E role.D of the graph, while r_Res runs
         self._exists_by_role = None
 
+        # role literals being eliminated by eliminate_roles (see doomed); None otherwise
+        self._role_vars = None
+
         self.horn_coding = horn_encoding()
         if horn_ENCODE:
             self.horn_coding.answer_literals = copy.deepcopy(horn_ENCODE.answer_literals)
@@ -296,7 +299,8 @@ class subH(Hypergraph_ont):
         already derived, present, with unusable definers, or subsumed."""
         key = (frozenset(tail), frozenset(head))
         return (key in self.derived_clauses or self.has_hyperedge(tail, head)
-                or self.unusable_definers(tail) or self.find_subsumer(tail, head) is not None)
+                or self.unusable_definers(tail) or self.find_subsumer(tail, head) is not None
+                or self.doomed(tail, head))
 
     def add_derived_clause(self, tail, head, pre_edges):
         """Add the conclusion tail -> head of an inference with premises pre_edges (Horn atoms)
@@ -316,7 +320,8 @@ class subH(Hypergraph_ont):
             # saturation loops terminate
             return None
         self.derived_clauses.add(key)
-        if self.unusable_definers(tail) or self.find_subsumer(tail, head) is not None:
+        if self.unusable_definers(tail) or self.find_subsumer(tail, head) is not None \
+                or self.doomed(tail, head):
             return None
         self.add_hyperedge(tail, head)
         new_id = self.get_hyperedge_id(tail, head)
@@ -324,6 +329,55 @@ class subH(Hypergraph_ont):
         if self.type != 'sub' and tail == {0} and head == {-1}:
             raise Contradiction(new_id)
         return new_id
+
+    # bound on the clauses with a role literal examined by doomed for its common literals
+    DOOMED_STAR_LIMIT = 256
+
+    def doomed(self, tail, head):
+        """eliminate_roles only: True if every clause without role literals that the clause
+        tail -> head can lead to is redundant, so it need not be added (the look-ahead of
+        apply_role_rule, for the Davis-Putnam elimination of the role literals).
+
+        Role literals occur positively in the clauses of the graph and negatively in the
+        constraints and their resolvents, and only role literals are resolved upon. So every
+        resolvent keeps all other literals of its premises, and a resolvent with a positive
+        role literal q keeps the other literals of a clause C u q present now (it descends from
+        one). Hence every role-free descendant of tail -> head contains its other literals M
+        plus, for every negative role literal not q of it, the literals common to the present
+        clauses C u q other than role literals. If M with them is a tautology or subsumed by a
+        clause (role-free, as M is; it or a stronger one stays, or it is deleted together with
+        all clauses with a definer that nothing refers to any more, prune_unreferenced, which
+        then deletes those descendants too), or some not q has no clause with q (then the clause
+        is deleted when q is eliminated), the clause adds nothing to the projection: the
+        Davis-Putnam result of the clauses with and without it are equivalent."""
+        rv = self._role_vars
+        if not rv:
+            return False
+        neg = [n for n in tail if n in rv]
+        if not neg:
+            return False
+        m_tail = {n for n in tail if n not in rv and n != 0}
+        m_head = {n for n in head if n not in rv and n != -1}
+        for q in neg:
+            star = self._backward_star.get(q)
+            if not star:
+                return True
+            if len(star) > self.DOOMED_STAR_LIMIT:
+                continue
+            ct = ch = None
+            for e in star:
+                t, h = self.literals(e)
+                t = {n for n in t if n not in rv}
+                h = {n for n in h if n not in rv}
+                ct = t if ct is None else ct & t
+                ch = h if ch is None else ch & h
+                if not ct and not ch:
+                    break
+            m_tail |= ct
+            m_head |= ch
+        if m_tail & m_head:
+            return True
+        return self.find_subsumer(m_tail, m_head) is not None
 
     def combine_two_edge_by_A(self, e_b, e_f, A):
         # A-rule on the concept name A: e_b has A in its head (C1 u A), e_f has A in its tail
@@ -532,7 +586,9 @@ class subH(Hypergraph_ont):
         heap = []
 
         def push(n):
-            c = (self.elimination_cost(n), len(self._backward_star[n]) + len(self._forward_star[n]), n)
+            # (names may also be role literals, see eliminate_roles: _node_key orders all nodes)
+            c = (self.elimination_cost(n), len(self._backward_star[n]) + len(self._forward_star[n]),
+                 _node_key(n), n)
             if cost.get(n) != c:
                 cost[n] = c
                 heapq.heappush(heap, c)
@@ -541,11 +597,11 @@ class subH(Hypergraph_ont):
         if propagate:
             self.propagate_singleton_conflicts(
                 [e for e in self._backward_star.get(-1, ()) if len(self.ftail(e)) == 1])
-        for n in sorted(names):
+        for n in sorted(names, key=_node_key):
             push(n)
         while heap:
             c = heapq.heappop(heap)
-            n = c[2]
+            n = c[3]
             if n not in names or cost.get(n) != c:
                 continue  # eliminated, or a stale entry
             names.discard(n)
@@ -563,7 +619,7 @@ class subH(Hypergraph_ont):
                 for e in sorted(new_edges, key=_edge_order):
                     touched |= self.backward_subsume(e, removed)
                 touched |= self.prune_unreferenced(removed)
-            for m in sorted(touched & names):
+            for m in sorted(touched & names, key=_node_key):
                 if self.has_node(m):
                     push(m)
                 else:
@@ -1189,6 +1245,70 @@ class subH(Hypergraph_ont):
         if all_new:
             self.deleteRedundantEdges()
         return all_new
+
+    def eliminate_roles(self):
+        """Role elimination of the main graph (rolE_Sigma, after role isolation): the closure under
+        the r-Rule for the roles not in the signature, restricted to the clauses without their
+        role literals, computed up to equivalence by Davis-Putnam elimination of these role
+        literals instead of by hyper-resolution (r_Res), which can build exponentially many
+        intermediate clauses, e.g. A <= E r.X_1 u ... u E r.X_n with B_i <= A r.(not X_i): r_Res
+        builds the subsets of the disjuncts, the elimination n resolvents.
+
+        Every forgotten role literal L is read as a propositional variable. Every r-Rule premise
+        pattern L_1, ..., L_m of a conflict K = not D_1 u ... u not D_k (role_rule_premise_patterns,
+        (a) and (b)) becomes the clause  not L_1 u ... u not L_m  (constraint), derived from K: it
+        is a consequence of K (E r.D_1 n A r.D_2 n ... n A r.D_k <= E r.(D_1 n ... n D_k) = bot;
+        likewise for (b)), and recorded so in the Horn encoding. Then the role literals are
+        eliminated with the A-Rule (eliminate_names: dynamic order, forward and backward
+        subsumption, every resolvent recorded with its two premises).
+
+        Equivalence with the r-Rule closure F restricted to the clauses without forgotten
+        roles (F0). (1) The patterns are fixed: in the main graph a definer under a forgotten
+        role occurs negatively only in the conflicts of D_Sigma(O) (renew_subH drops the clauses
+        of cl(O) with such a definer, and the definers of every clause tail have a literal under
+        a role of the signature only, Rol_D_parents_all_not_in_Sig), and an r-Rule conclusion
+        consists of the residuals C_i of its premises, whose definers are of that kind: no
+        conclusion is a conflict with a pattern for a forgotten role. (2) The clauses and the
+        constraints entail every r-Rule conclusion (resolve each L_i of a constraint with its
+        premise C_i u L_i), hence F0. (3) Conversely, let v satisfy F0 (over the other
+        literals); set the role literals true by an inclusion-minimal set S such that v + S
+        satisfies F (S = all role literals satisfies it: they occur positively in F). If a
+        constraint had all its L_i in S, minimality gives for each i a clause C_i u L_i of F
+        whose only true literal is L_i (distinct clauses); the r-Rule conclusion C_1 u ... u C_m
+        is in F (or subsumed by a clause of F) and false under v + S: impossible. So v + S
+        satisfies the clauses and the constraints. Hence F0 is equivalent to the projection of
+        clauses + constraints onto the other literals, which Davis-Putnam elimination computes
+        (in any order, with subsumption). For dm: every result clause has a grounded Horn
+        proof by sound inferences (A-Rule steps and the constraints, consequences of their
+        conflicts), so the traced axioms entail it. The conflict top <= bot is not a pattern:
+        it subsumes every clause (simplify)."""
+        roles = self.r_appeared - self.sig_r
+        exists_by_role, definer_roles, literals = {}, {}, []
+        for n in self.get_node_set():
+            if isinstance(n, frozenset):
+                D, r = self.get_role_and_definer(n)
+                if r not in roles:
+                    continue
+                literals.append(n)
+                definer_roles.setdefault(D, set()).add(r)
+                if 'E' in n:
+                    exists_by_role.setdefault(r, []).append(n)
+        for r in exists_by_role:
+            exists_by_role[r].sort(key=_node_key)
+        self._exists_by_role = exists_by_role
+        try:
+            conflicts = [e for e in self._backward_star.get(-1, ()) if self.is_definer_clause(e)]
+            self._role_vars = set(literals)
+            for c in sorted(conflicts, key=_edge_order):
+                tail = sorted(self.ftail(c))
+                for r in sorted(set.intersection(*(definer_roles.get(D, set()) for D in tail))):
+                    for pattern in self.role_rule_premise_patterns(tail, r):
+                        self.add_derived_clause(set(pattern), {-1}, [f"{self.type}:{c}"])
+            self._exists_by_role = None
+            self.eliminate_names(literals)
+        finally:
+            self._exists_by_role = None
+            self._role_vars = None
 
     def resolution(self, new_edges):
         """Saturation used to compute D_Sigma(O) (paper, Lemma 1): all concept names are
