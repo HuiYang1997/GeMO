@@ -67,7 +67,10 @@ class horn_encoding(object):
         literals). Atoms are justified in order of cost and every premise of a chosen inference
         is justified before its conclusion, so the justifications form an acyclic, grounded
         proof DAG. Time O(E log E) and memory O(E) for E recorded premise references; no
-        support set is materialised (they are collected once, by _leaves)."""
+        support set is materialised (they are collected once, by _leaves). Costs are exact
+        Python integers: a tree cost can grow exponentially with the depth of a shared proof
+        DAG, and binary64 floats would make distinct costs above 2^53 equal (or infinite), so
+        the cheaper of two proofs could lose the tie-break (audit round 5)."""
         reachable, stack = set([root]), [root]
         while stack:
             atom = stack.pop()
@@ -95,7 +98,7 @@ class horn_encoding(object):
                 for n in need:
                     waiting.setdefault(n, []).append(i)
                 if not need:
-                    heapq.heappush(heap, (float(len(pre)), i))
+                    heapq.heappush(heap, (len(pre), i))
 
         just, cost = {}, {}
         while heap:
@@ -109,7 +112,7 @@ class horn_encoding(object):
                 if unjustified[j] == 0:
                     con2, pre2 = infs[j]
                     if con2 not in just:
-                        heapq.heappush(heap, (sum(1.0 if n in literals else cost[n] for n in pre2), j))
+                        heapq.heappush(heap, (sum(1 if n in literals else cost[n] for n in pre2), j))
         return just
 
     def _leaves(self, premise_sets, just):

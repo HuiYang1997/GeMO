@@ -174,7 +174,9 @@ def test_syntactic_tautologies_are_not_written():
     for text in (result.gm, result.gm_star):
         assert not re.search(r"^SubClassOf\((\S+) \1\)$", text, re.M)
         assert not re.search(r"<http://e/S>\) <http://e/S>\)", text)
-    assert result.stats["gm"]["clauses"] == 5
+    # (audit round 5, def#11: the factored defining clauses, e.g. ((P n Q) u R) <= P u R, are
+    # tautologies too; only the input axiom is left, it was 5)
+    assert result.stats["gm"]["clauses"] == 1
 
 
 def test_output_order_does_not_depend_on_hash_seed():

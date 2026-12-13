@@ -760,12 +760,28 @@ class Hypergraph_ont(DirectedHypergraph):
         # can expose a subsumption that the clauses do not show, e.g. A <= E r.(P u Q) and
         # A <= E r.P u E r.Q u E s.B (heads {E r.D1} and {E r.D2, E r.D3, E s.D4}). An axiom
         # L <= R whose conjuncts of L and disjuncts of R are among those of another axiom
-        # L' <= R' entails it, which is dropped (the stronger one is written).
+        # L' <= R' entails it, which is dropped (the stronger one is written). The operands are
+        # compared with the merged restrictions split again (audit round 5): a disjunct
+        # E r.(C_1 u ... u C_k) of R is E r.C_1 u ... u E r.C_k, a conjunct A r.(C_1 n ... n C_k)
+        # of L is A r.C_1 n ... n A r.C_k (exact), so that A <= E r.(P u Q) is seen to entail
+        # A <= E r.(P u Q u B), the merge of E r.P u E r.(Q u B)
         signed = {}
         for key in best:
             lhs, rhs = key
-            signed[key] = frozenset([(0, c) for c in E.operands(lhs, 'and') if c != E.TOP]
-                                    + [(1, d) for d in E.operands(rhs, 'or') if d != E.BOT])
+            ops = []
+            for c in E.operands(lhs, 'and'):
+                node = E.nodes[c]
+                if node[0] == 'all':
+                    ops.extend((0, 'all', node[1], x) for x in E.operands(node[2], 'and'))
+                elif c != E.TOP:
+                    ops.append((0, '', '', c))
+            for d in E.operands(rhs, 'or'):
+                node = E.nodes[d]
+                if node[0] == 'some':
+                    ops.extend((1, 'some', node[1], x) for x in E.operands(node[2], 'or'))
+                elif d != E.BOT:
+                    ops.append((1, '', '', d))
+            signed[key] = frozenset(ops)
         keep = minimal_sets(signed, lambda key: (E.digest[key[0]], E.digest[key[1]]))
         # write in an order independent of hyperedge creation (which follows set iteration)
         return [best[key][1] for key in
@@ -1024,6 +1040,7 @@ class ExprTable:
         self._ofn = {}      # rendered strings of the small nodes only (see ofn)
         self._parsed = {}
         self._jmemo = {}    # (kind, operand ids, depth) -> result of _junction
+        self.merge_budget = self.MERGE_BUDGET
         self.TOP = self._intern(('top',))
         self.BOT = self._intern(('bot',))
 
@@ -1063,9 +1080,20 @@ class ExprTable:
     # (_junction, _factor share this budget); deeper ones are kept apart, which is equivalent
     # too (bounds the recursion)
     MERGE_DEPTH = 150
+    # number of restriction merges (distinct, memoised) per table: the memo only helps for equal
+    # operand sets, and a DAG of linear size can request exponentially many different merges
+    # (audit round 5: universal fillers that collect a different subset of obligations along
+    # every path); afterwards restrictions are kept apart, which is equivalent too
+    MERGE_BUDGET = 50000
 
     def _junction(self, kind, cs, depth=0):
         unit, zero = (self.TOP, self.BOT) if kind == 'and' else (self.BOT, self.TOP)
+        if len(cs) == 1:
+            # one operand: the junction is the operand itself (an existing node); not copying
+            # its operands keeps e.g. the key of a clause  not D u P_i  (output_key) O(1)
+            # instead of O(|C_D|) for a C_D with many conjuncts
+            for c in cs:
+                return c
         items = set()
         for c in cs:
             node = self.nodes[c]
@@ -1095,7 +1123,7 @@ class ExprTable:
         # operands can share a role.
         q = 'all' if kind == 'and' else 'some'
         inner = 'or' if kind == 'and' else 'and'
-        if depth < self.MERGE_DEPTH and len(items) > 1:
+        if depth < self.MERGE_DEPTH and len(items) > 1 and self.merge_budget > 0:
             groups = {}
             for c in items:
                 node = self.nodes[c]
@@ -1103,6 +1131,7 @@ class ExprTable:
                     groups.setdefault(node[1], []).append(c)
             for role, group in sorted(groups.items()):
                 if len(group) > 1:
+                    self.merge_budget -= 1
                     items.difference_update(group)
                     filler = self.factor([self.operands(self.nodes[c][2], inner) for c in group],
                                          kind, depth + 1)
@@ -1124,43 +1153,81 @@ class ExprTable:
         node = self.nodes[c]
         return node[1] if node[0] == kind else frozenset((c,))
 
+    # bounds of the recursive syntactic test of is_tautology (nesting depth, nodes visited)
+    TAUTOLOGY_DEPTH = 32
+    TAUTOLOGY_WORK = 20000
+
     def is_tautology(self, lhs, rhs):
-        """True if lhs SubClassOf rhs is valid for a simple syntactic reason: lhs is bottom, rhs
-        is top, lhs = rhs, a conjunct of lhs is a disjunct of rhs, a conjunct of lhs is a
-        disjunction of disjuncts of rhs, a disjunct of rhs is a conjunction of conjuncts of lhs,
-        or lhs (rhs) contains a concept and its complement as conjuncts (disjuncts)."""
+        """True if lhs SubClassOf rhs is valid for a simple syntactic reason. With L the
+        conjuncts of lhs and R the disjuncts of rhs, x is *covered* (lhs n x <= rhs) if x is in R,
+        its complement (_complement_in, e.g. E r.C for A r.(not C)) is in L, x is a disjunction
+        of covered concepts or a conjunction with a covered conjunct; dually x is *implied*
+        (lhs <= rhs u x) if x is in L, its complement is in R, x is a conjunction of implied
+        concepts or a disjunction with an implied disjunct. lhs <= rhs is valid if lhs is bottom,
+        rhs is top, lhs = rhs, a conjunct of lhs is covered or a disjunct of rhs is implied
+        (lhs n c = lhs, rhs u d = rhs). E.g. (P u not Q) n Q <= P, and ((P n Q) u R) <= P u R, a
+        defining clause of a definer with C_D = (P n Q) u R once D is replaced by C_D (factor).
+        The recursion is bounded (TAUTOLOGY_DEPTH, TAUTOLOGY_WORK; beyond, not covered /
+        implied) and memoised per call, so it is linear in the DAG it visits."""
         if lhs == self.BOT or rhs == self.TOP or lhs == rhs:
             return True
         conjuncts, disjuncts = self.operands(lhs, 'and'), self.operands(rhs, 'or')
         if conjuncts & disjuncts:
             return True
-        # a disjunction X_1 u ... u X_k among the conjuncts: lhs is a tautology if every X_i is a
-        # disjunct of rhs or its complement is another conjunct of lhs (then X_i n lhs is
-        # empty), e.g. (P u not Q) n Q <= P; dually for a conjunction among the disjuncts of rhs
-        for c in conjuncts:
-            node = self.nodes[c]
-            if node[0] == 'or' and all(x in disjuncts or self._complement_in(x, conjuncts)
-                                       for x in node[1]):
-                return True
-        for d in disjuncts:
-            node = self.nodes[d]
-            if node[0] == 'and' and all(x in conjuncts or self._complement_in(x, disjuncts)
-                                        for x in node[1]):
-                return True
-        for ops in (conjuncts, disjuncts):
-            for c in ops:
-                node = self.nodes[c]
-                if node[0] == 'not' and node[1] in ops:
-                    return True
-        return False
+        memo = {}
+        work = [self.TAUTOLOGY_WORK]
+
+        def test(x, covered, depth):
+            # covered: lhs n x <= rhs; otherwise implied: lhs <= rhs u x
+            key = (x, covered)
+            res = memo.get(key)
+            if res is not None:
+                return res
+            mine, other = (disjuncts, conjuncts) if covered else (conjuncts, disjuncts)
+            res = x in mine or self._complement_in(x, other)
+            if not res and depth < self.TAUTOLOGY_DEPTH and work[0] > 0:
+                work[0] -= 1
+                node = self.nodes[x]
+                if node[0] in ('and', 'or'):
+                    every = (node[0] == 'or') == covered
+                    if every:
+                        res = all(test(y, covered, depth + 1) for y in node[1])
+                    else:
+                        res = any(test(y, covered, depth + 1) for y in node[1])
+            memo[key] = res
+            return res
+
+        return (any(test(c, True, 0) for c in conjuncts)
+                or any(test(d, False, 0) for d in disjuncts))
 
     def _complement_in(self, x, ops):
-        # is the complement of x (not x, or y if x = not y) one of ops? (nothing is created)
+        """Is (an existing node equivalent to) the complement of x one of ops? The complement
+        of not y is y, that of y is not y, and the dual restriction with the complementary
+        filler: not E r.C = A r.(not C), not A r.C = E r.(not C), with not top = bot (e.g.
+        E r.top u A r.bot, left by conD-Elim (A r.bot) and D-Prop (E r.top), is valid: an
+        element has an r-successor or none). Nothing is created."""
         node = self.nodes[x]
         if node[0] == 'not':
             return node[1] in ops
+        if node[0] in ('some', 'all'):
+            comp = self._complement_of(node[2])
+            if comp is None:
+                return False
+            dual = self.ids.get(('all' if node[0] == 'some' else 'some', node[1], comp))
+            return dual is not None and dual in ops
         neg = self.ids.get(('not', x))
         return neg is not None and neg in ops
+
+    def _complement_of(self, x):
+        # id of an existing node equivalent to the complement of x, or None (nothing is created)
+        if x == self.TOP:
+            return self.BOT
+        if x == self.BOT:
+            return self.TOP
+        node = self.nodes[x]
+        if node[0] == 'not':
+            return node[1]
+        return self.ids.get(('not', x))
 
     def disj(self, cs):
         return self._junction('or', cs)
@@ -1357,10 +1424,21 @@ class ExprTable:
             return unit
         if not cls[0]:
             return zero   # an empty clause (bottom) / an empty term (top)
-        minimal = []
+        # absorption by increasing size: distinct clauses of one size never subsume each other,
+        # so a clause is compared only with the kept strictly smaller ones indexed under one of
+        # its literals (each kept clause is indexed under its smallest literal after its whole
+        # size class), not with every kept clause (n singleton conjuncts: n lookups instead of
+        # n^2 / 2 subset tests)
+        minimal, index, batch, size = [], {}, [], None
         for c in cls:
-            if not any(m <= c for m in minimal):
-                minimal.append(c)
+            if len(c) != size:
+                for b in batch:
+                    index.setdefault(min(b), []).append(b)
+                batch, size = [], len(c)
+            if any(m <= c for x in c for m in index.get(x, ())):
+                continue
+            minimal.append(c)
+            batch.append(c)
         return self._factor(minimal, depth, kind)
 
     def _factor(self, cls, depth, kind='and'):

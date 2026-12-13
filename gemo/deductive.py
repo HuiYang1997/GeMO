@@ -13,7 +13,7 @@ clause is mapped to the axiom of O it was obtained from:
 import os
 import shutil
 
-from .hypergraph_ont import (CLAUSES_JAR, Hypergraph_ont, JavaTimeout, _INTERNAL_DEFINER,
+from .hypergraph_ont import (CLAUSES_JAR, Hypergraph_ont, JavaTimeout, LazyCD, _INTERNAL_DEFINER,
                              remaining, run_java)
 from .api import java_path
 from .tools import log
@@ -27,9 +27,19 @@ HEADER = ("Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n"
           "Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\n\n")
 
 
+class _ConjunctTable(LazyCD):
+    """The part of LazyCD that the structural keys need (_definer_keys reads only conjuncts):
+    the conjuncts of every definer, without building (factoring) the expression of C_D."""
+
+    def define(self, D, conjuncts):
+        self.conjuncts[D] = conjuncts
+        self.lengths[D] = 0   # marks D as unfolded (unfold_D); the length is never used here
+
+
 class _Clauses(Hypergraph_ont):
     def __init__(self, path):
         super().__init__()
+        self.D2CD = _ConjunctTable()
         self.load(path)
         for D in list(self.D2QrD):
             self.unfold_D(D)

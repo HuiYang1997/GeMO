@@ -226,10 +226,13 @@ class subH(Hypergraph_ont):
         which reads the literals of cl_Sigma(O) only, Def. 4 (i)) and (ii) for every role s and every
         pattern (a), (b) of role_rule_premise_patterns that T could have under s (judged from
         the literals of cl(O), a superset of those of the graph), Par(T) (resp. Par(T) |
-        parents(X)) is unusable (_unusable_set), so every such conclusion is pruned by
-        unusable_definers. Both conditions hold for every superset of T (a pattern of a
-        superset contains a pattern of T: (a) with E s.D_i, D_i in T, is (a) for T; with D_i
-        not in T it is (b) for T with X = D_i; (b) stays (b)). Hence, as for unusable tails,
+        parents(X)) is unusable (_unusable_set) or itself useless (audit round 5: the same test
+        one ancestor level up, recursively, within USELESS_DEPTH / USELESS_WORK; a cut test
+        counts as not useless), so every such conclusion is pruned by unusable_definers. Both
+        conditions hold for every superset of T (a pattern of a superset contains a pattern of
+        T: (a) with E s.D_i, D_i in T, is (a) for T; with D_i not in T it is (b) for T with
+        X = D_i; (b) stays (b); and supersets of unusable sets are unusable, of useless sets
+        useless, by induction on the recursion). Hence, as for unusable tails,
         the descendants of a clause with a useless tail have useless tails, are never accepted,
         and only yield pruned conclusions when used as e_neg; a clause with a useless tail
         subsumes only clauses with useless tails. Not deriving them changes neither the
@@ -240,28 +243,63 @@ class subH(Hypergraph_ont):
         A <= E r.(E r.W), B <= E r.(A r.X1 n ...) in pre[r]: the inner literals under r are not
         in cl_Sigma(O) (their parents occur under the forgotten r), so (i) holds for them; their
         conflicts are still derived where a rule can consume them ((ii) judges the internal
-        r-Rule steps from all literals of cl(O))."""
+        r-Rule steps from all literals of cl(O)). One level deeper: A <= E r.(E s.(E t.W)),
+        B <= E r.(A s.(A t.X1 n A t.Y1 n ...)): the t-conflicts have the parents {P, Q} (E s, A s:
+        usable), whose parents (two E r) are unusable, so {P, Q} is useless and so are they."""
         if self.iso_role is None or self.definer_parents is None:
             return False
-        key = frozenset(definers)
-        res = self._useless_cache.get(key)
-        if res is None:
-            res = self._compute_useless(key)
-            self._useless_cache[key] = res
-        return res
+        return self._useless(frozenset(definers), 0)[0]
 
-    def _compute_useless(self, T):
+    # bounds of the recursive test of useless_definers on parent sets: nesting depth, and
+    # parent sets computed per graph (beyond them a set counts as not useless)
+    USELESS_DEPTH = 16
+    USELESS_WORK = 20000
+
+    def _useless(self, T, depth):
+        # (useless_definers(T), exact): exact is False if the test was cut (depth, work, or a set
+        # already under test: pattern (b) adds the parents of an arbitrary X, so the parent
+        # sets need not climb); then the result is False, a conservative answer, not cached
+        res = self._useless_cache.get(T)
+        if res is not None:
+            return res, True
+        active = self.__dict__.setdefault('_useless_active', set())
+        if depth:
+            budget = self.__dict__.setdefault('_useless_work', self.USELESS_WORK)
+            if depth >= self.USELESS_DEPTH or budget <= 0 or T in active:
+                return False, False
+            self._useless_work = budget - 1
+        active.add(T)
+        try:
+            res, exact = self._compute_useless(T, depth)
+        finally:
+            active.discard(T)
+        if exact or res:
+            self._useless_cache[T] = res
+        return res, exact
+
+    def _compute_useless(self, T, depth=0):
         lits = self.definer_literals
         r0 = self.iso_role
         if self.exportable_definers is not None:
             if T <= self.exportable_definers:
-                return False  # could be exported for r0
+                return False, True  # could be exported for r0
         elif all(any(r == r0 for _, r in lits.get(D, ())) for D in T):
-            return False  # could be exported for r0
+            return False, True  # could be exported for r0
         par = frozenset().union(*(self.definer_parents.get(D, frozenset()) for D in T))
+        exact = [True]
 
         def usable(bound):
-            return len(bound) <= 1 or not self._unusable_set(bound)
+            # can a clause with the definers bound in its tail be consumed or exported? Not if
+            # bound is unusable, or useless itself (audit round 5: the test one ancestor level
+            # up, and so on, within the bounds of _useless)
+            if len(bound) > 1 and self._unusable_set(bound):
+                return False
+            if not bound:
+                return True
+            res, ex = self._useless(bound, depth + 1)
+            if not ex:
+                exact[0] = False
+            return not res
 
         roles = None
         for D in T:
@@ -273,13 +311,13 @@ class subH(Hypergraph_ont):
                 # pattern (a): E s.D_i for the definer(s) of T allowed to be existential
                 cands = non_universal or list(T)
                 if any(('E', s) in lits[D] for D in cands) and usable(par):
-                    return False
+                    return False, exact[0]
             if not non_universal:
                 # pattern (b): any E s.X with X not in T
                 for parents, Xs in self._exist_parents(s).items():
                     if any(X not in T for X in Xs) and usable(par | parents):
-                        return False
-        return True
+                        return False, exact[0]
+        return True, True
 
     def _exist_parents(self, s):
         # parents(X) -> [X] for the definers X with a literal E s.X in cl(O)
@@ -321,7 +359,7 @@ class subH(Hypergraph_ont):
             return None
         self.derived_clauses.add(key)
         if self.unusable_definers(tail) or self.find_subsumer(tail, head) is not None \
-                or self.doomed(tail, head):
+                or self.doomed(tail, head, deep=True):
             return None
         self.add_hyperedge(tail, head)
         new_id = self.get_hyperedge_id(tail, head)
@@ -332,8 +370,10 @@ class subH(Hypergraph_ont):
 
     # bound on the clauses with a role literal examined by doomed for its common literals
     DOOMED_STAR_LIMIT = 256
+    # bound on the subsumption tests of the deeper look-ahead of doomed (alternatives, pairs)
+    DOOMED_TEST_LIMIT = 128
 
-    def doomed(self, tail, head):
+    def doomed(self, tail, head, deep=False):
         """eliminate_roles only: True if every clause without role literals that the clause
         tail -> head can lead to is redundant, so it need not be added (the look-ahead of
         apply_role_rule, for the Davis-Putnam elimination of the role literals).
@@ -343,13 +383,26 @@ class subH(Hypergraph_ont):
         resolvent keeps all other literals of its premises, and a resolvent with a positive
         role literal q keeps the other literals of a clause C u q present now (it descends from
         one). Hence every role-free descendant of tail -> head contains its other literals M
-        plus, for every negative role literal not q of it, the literals common to the present
-        clauses C u q other than role literals. If M with them is a tautology or subsumed by a
-        clause (role-free, as M is; it or a stronger one stays, or it is deleted together with
-        all clauses with a definer that nothing refers to any more, prune_unreferenced, which
-        then deletes those descendants too), or some not q has no clause with q (then the clause
-        is deleted when q is eliminated), the clause adds nothing to the projection: the
-        Davis-Putnam result of the clauses with and without it are equivalent."""
+        plus, for every negative role literal not q of it, the other literals a (alternative)
+        of some present clause C u q (possibly one clause for several q). A set L of role-free
+        literals is hopeless if it is a tautology or subsumed by a clause (role-free, as L is;
+        it or a stronger one stays, or it is deleted together with all clauses with a definer
+        that nothing refers to any more, prune_unreferenced, which then deletes those
+        descendants too); supersets of hopeless sets are hopeless. The clause adds nothing to
+        the projection (the Davis-Putnam results of the clauses with and without it are
+        equivalent) if some not q has no clause with q (then the clause is deleted when q is
+        eliminated), or M with the literals common to the alternatives of every not q is
+        hopeless. With deep (add_derived_clause; not for the cost estimates), also, as steps 2
+        and 2b of apply_role_rule: an alternative a with M | a hopeless is dropped (no
+        non-redundant descendant uses it), which can enlarge the common literals (to a
+        fixpoint); the clause is doomed if a not q has no alternative left, or if two not q, q'
+        have no pair of alternatives a, a' with M | a | a' not hopeless (audit round 5: e.g. the
+        constraint not E r.Y u not A r.Z u not A r.X_1 u ... u not A r.X_n of a conflict, with
+        U_j -> E r.Y, V_k -> A r.Z and U_j n V_k <= bot for all j, k: without the test, the
+        elimination of the A r.X_i, two alternatives each, built 2^n intermediate clauses).
+        Each of the two deeper tests stops after DOOMED_TEST_LIMIT subsumption tests (an
+        optimisation only: then the clause is kept); positions with more alternatives are tried
+        first."""
         rv = self._role_vars
         if not rv:
             return False
@@ -358,26 +411,81 @@ class subH(Hypergraph_ont):
             return False
         m_tail = {n for n in tail if n not in rv and n != 0}
         m_head = {n for n in head if n not in rv and n != -1}
-        for q in neg:
+        positions = []
+        for q in sorted(neg, key=_node_key):
             star = self._backward_star.get(q)
             if not star:
                 return True
             if len(star) > self.DOOMED_STAR_LIMIT:
                 continue
             ct = ch = None
+            alts = set()
             for e in star:
                 t, h = self.literals(e)
-                t = {n for n in t if n not in rv}
-                h = {n for n in h if n not in rv}
+                t = frozenset(n for n in t if n not in rv)
+                h = frozenset(n for n in h if n not in rv)
+                alts.add((t, h))
                 ct = t if ct is None else ct & t
                 ch = h if ch is None else ch & h
-                if not ct and not ch:
-                    break
             m_tail |= ct
             m_head |= ch
-        if m_tail & m_head:
+            if len(alts) > 1:
+                positions.append(sorted(alts, key=lambda a: (len(a[0]) + len(a[1]),
+                                                             sorted(map(_node_key, a[0] | a[1])))))
+        if m_tail & m_head or self.find_subsumer(m_tail, m_head) is not None:
             return True
-        return self.find_subsumer(m_tail, m_head) is not None
+        if not deep or not positions:
+            return False
+
+        # the positions with the most alternatives first (they multiply the intermediate
+        # clauses most); run-independent order, so the bounded tests are too
+        positions.sort(key=lambda alts: -len(alts))
+        budget = [self.DOOMED_TEST_LIMIT]
+
+        def hopeless(t, h):
+            # None if the budget is used up
+            if budget[0] <= 0:
+                return None
+            budget[0] -= 1
+            return not t.isdisjoint(h) or self.find_subsumer(t, h) is not None
+
+        changed = True
+        while changed:
+            changed = False
+            for k, alts in enumerate(positions):
+                keep = [a for a in alts if hopeless(m_tail | a[0], m_head | a[1]) is not True]
+                if not keep:
+                    return True
+                if len(keep) < len(alts):
+                    positions[k] = keep
+                    t = frozenset.intersection(*(a[0] for a in keep))
+                    h = frozenset.intersection(*(a[1] for a in keep))
+                    if not (t <= m_tail and h <= m_head):
+                        m_tail |= t
+                        m_head |= h
+                        if m_tail & m_head or self.find_subsumer(m_tail, m_head) is not None:
+                            return True
+                        changed = True
+            if budget[0] <= 0:
+                return False
+        positions = [alts for alts in positions if len(alts) > 1]
+        budget[0] = self.DOOMED_TEST_LIMIT
+        for j in range(len(positions)):
+            for k in range(j + 1, len(positions)):
+                compatible = False
+                for a in positions[j]:
+                    for b in positions[k]:
+                        res = hopeless(m_tail | a[0] | b[0], m_head | a[1] | b[1])
+                        if res is None:
+                            return False
+                        if not res:
+                            compatible = True
+                            break
+                    if compatible:
+                        break
+                if not compatible:
+                    return True
+        return False
 
     def combine_two_edge_by_A(self, e_b, e_f, A):
         # A-rule on the concept name A: e_b has A in its head (C1 u A), e_f has A in its tail
@@ -599,9 +707,13 @@ class subH(Hypergraph_ont):
                 heapq.heappush(heap, c)
 
         propagate = self.type != 'sub'
+        collect = not propagate and self._role_vars is None
         if propagate:
             self.propagate_singleton_conflicts(
-                [e for e in self._backward_star.get(-1, ()) if len(self.ftail(e)) == 1])
+                [e for e in self._backward_star.get(-1, ()) if self._is_conflict_tail(self.ftail(e))])
+        elif collect:
+            self.delete_unreachable(names)
+        work = 0
         for n in sorted(names, key=_node_key):
             push(n)
         while heap:
@@ -624,12 +736,73 @@ class subH(Hypergraph_ont):
                 for e in sorted(new_edges, key=_edge_order):
                     touched |= self.backward_subsume(e, removed)
                 touched |= self.prune_unreferenced(removed)
+                if collect:
+                    # the reachability pass costs one scan of the clauses: run it once the
+                    # clauses added and deleted since the last one are as many as there are
+                    # clauses (amortised linear in the work of the elimination)
+                    work += len(new_edges) + len(removed)
+                    if work >= max(self.COLLECT_MIN_WORK, len(self._hyperedge_attributes)):
+                        work = 0
+                        touched |= self.delete_unreachable(names)
             for m in sorted(touched & names, key=_node_key):
                 if self.has_node(m):
                     push(m)
                 else:
                     names.discard(m)
         return
+
+    # minimal work (clauses added and deleted) between two reachability passes of
+    # eliminate_names in the main graph
+    COLLECT_MIN_WORK = 64
+
+    def delete_unreachable(self, names):
+        """Main graph, during the elimination of the concept names names (audit round 5):
+        delete the clauses with a negative symbol that is not reachable, where the symbols are
+        the definers and the names still to be eliminated (not in the signature), and a symbol
+        is reachable if a kept clause has it positively (a name in its head, or the definer of
+        a role literal Q r.D of its head); a clause is kept iff all its negative symbols are
+        reachable (least fixpoint, from the clauses without negative symbols). This also
+        deletes cycles referred to only from within, e.g. L <= E r.D, D <= L once the clause
+        A <= E r.D' with D' <= L outside is subsumed by A <= bot, which prune_unreferenced
+        (no literal Q r.D left at all) does not see, and which the elimination would expand
+        first (Definition 6, step 2, generalised to forgotten names).
+
+        Sigma-inseparable (as delete_unreferenced_definers): the kept clauses are a subset, and a
+        model of them becomes a model of all clauses by interpreting every unreachable symbol
+        as empty: a kept clause contains no unreachable symbol (its negative ones are
+        reachable, its positive ones become reachable), and every deleted clause contains not X
+        for an unreachable X. The symbols are not in the signature, and their elimination
+        (eliminate_names) or their replacement by C_D (gm) follows. Returns the names of the
+        literals of the deleted clauses."""
+        names = {n for n in names if self.has_node(n)}
+        reachable, need, waiting, queue = set(), {}, {}, []
+        for e in self._hyperedge_attributes:
+            ds = {n for n in self.ftail(e) if n in names or self.is_definer(n)}
+            if ds:
+                need[e] = len(ds)
+                for d in ds:
+                    waiting.setdefault(d, []).append(e)
+            else:
+                queue.append(e)
+        while queue:
+            e = queue.pop()
+            for n in self.fhead(e):
+                if isinstance(n, frozenset):
+                    n = self.get_role_and_definer(n)[0]
+                elif n not in names:
+                    continue
+                if n not in reachable:
+                    reachable.add(n)
+                    for c in waiting.pop(n, ()):
+                        need[c] -= 1
+                        if need[c] == 0:
+                            queue.append(c)
+        touched = set()
+        for e in sorted((e for e, k in need.items() if k > 0), key=_edge_order):
+            touched.update(self.ftail(e))
+            touched.update(self.fhead(e))
+            self.remove_hyperedge(e)
+        return touched
 
     def prune_unreferenced(self, heads):
         """Main graph: delete the clauses with not D for every definer D of a role literal of
@@ -653,12 +826,17 @@ class subH(Hypergraph_ont):
         return touched
 
     def propagate_singleton_conflicts(self, edges):
-        """pre[r] graphs: for every singleton conflict not D among edges (and those derived
-        from them), apply the r-Rule at once:
-          (a) (n = 1) to every premise C u E s.D: its conclusion C subsumes the premise;
-          (b) if also top <= A s.D is present (s has no successor at all), to every premise
-              C u E s.X, any X, with top <= A s.D as the universal premise: its conclusion C
-              subsumes the premise. The same is checked when a clause top <= A s.D is added.
+        """pre[r] graphs: apply the r-Rule at once with the conflicts among edges (and those
+        derived from them) whose conclusions subsume a premise:
+          (a) a singleton conflict not D (n = 1) with every premise C u E s.D: its conclusion C
+              subsumes the premise;
+          (b) a conflict not D_1 u ... u not D_k (k >= 1) all of whose definers have an
+              unconditional universal top <= A s.D_i (s has no successor at all: it would be in
+              every D_i), with every premise C u E s.X, any X, and the k clauses top <= A s.D_i
+              as the universal premises (pattern (b) of role_rule_premise_patterns if X is not
+              among the D_i, pattern (a) otherwise; the universal premises add nothing): its
+              conclusion C subsumes the premise. The same is checked when a clause
+              top <= A s.D is added (with the conflicts containing D).
         The subsumed premises are deleted. Returns the names of the changed clauses.
 
         Interleaving these r-Rule steps with the elimination of the concept names (instead of
@@ -668,7 +846,9 @@ class subH(Hypergraph_ont):
         the same consequences over definers and roles; r_Res then saturates it as before, and
         its completeness for the conflicts (every entailed one is subsumed by a derived one)
         holds for any such name-free set. It avoids the product of the alternatives of a
-        disjunction whose disjuncts each have an unsatisfiable existential restriction."""
+        disjunction whose disjuncts each have an unsatisfiable existential restriction, also
+        when the successors are excluded only jointly (top <= A s.P, top <= A s.Q, P n Q <= bot:
+        the conflict not D_P u not D_Q; audit round 5)."""
         touched = set()
         queue = deque(sorted((e for e in edges if self.has_hyperedge_id(e)), key=_edge_order))
         while queue:
@@ -677,25 +857,28 @@ class subH(Hypergraph_ont):
                 continue
             jobs = []   # (role literal to remove, premises besides the clause containing it)
             tail, head = self.ftail(e), self.fhead(e)
-            if head == {-1} and len(tail) == 1:
-                (D,) = tail
-                if not self.is_definer(D):
-                    continue
-                jobs = [(node, [e]) for node in self._exists_of(D)]
-                for s in self._universal_roles(D):
-                    univ = self.get_hyperedge_id({0}, {frozenset(['A', s, D])}) \
-                        if self.has_hyperedge({0}, {frozenset(['A', s, D])}) else None
-                    if univ is not None:
-                        jobs += [(node, [e, univ]) for node in self._exists_of_role(s)]
+            if head == {-1} and self._is_conflict_tail(tail):
+                if len(tail) == 1:
+                    (D,) = tail
+                    jobs = [(node, [e]) for node in self._exists_of(D)]
+                for s in self._common_universal_roles(tail):
+                    univs = self._unconditional_universals(tail, s)
+                    if univs is not None:
+                        jobs += [(node, [e] + univs) for node in self._exists_of_role(s)]
             elif tail == {0} and len(head) == 1:
                 (node,) = head
                 if not (isinstance(node, frozenset) and 'A' in node):
                     continue
                 D, s = self.get_role_and_definer(node)
-                if s in self.sig_r or not self.has_hyperedge({D}, {-1}):
+                if s in self.sig_r or not self.has_node(D):
                     continue
-                e_neg = self.get_hyperedge_id({D}, {-1})
-                jobs = [(n, [e_neg, e]) for n in self._exists_of_role(s)]
+                for c in sorted(self._forward_star.get(D, ()), key=_edge_order):
+                    c_tail = self.ftail(c)
+                    if self.fhead(c) != {-1} or not self._is_conflict_tail(c_tail):
+                        continue
+                    univs = self._unconditional_universals(c_tail, s)
+                    if univs is not None:
+                        jobs += [(n, [c] + univs) for n in self._exists_of_role(s)]
             for node, premises in jobs:
                 pre = [f"{self.type}:{x}" for x in premises]
                 for p in sorted(self._backward_star.get(node, ()), key=_edge_order):
@@ -717,9 +900,33 @@ class subH(Hypergraph_ont):
                     if new_id is not None:
                         touched |= self.backward_subsume(new_id)
                         nt, nh = self.ftail(new_id), self.fhead(new_id)
-                        if (nh == {-1} and len(nt) == 1) or (nt == {0} and len(nh) == 1):
+                        if (nh == {-1} and self._is_conflict_tail(nt)) or (nt == {0} and len(nh) == 1):
                             queue.append(new_id)
         return touched
+
+    def _is_conflict_tail(self, tail):
+        # the tail of a conflict not D_1 u ... u not D_k (k >= 1)?
+        return bool(tail) and all(self.is_definer(n) for n in tail)
+
+    def _common_universal_roles(self, tail):
+        # the roles s (not in the signature) with a literal A s.D in the graph for every D of tail
+        roles = None
+        for D in tail:
+            rs = set(self._universal_roles(D))
+            roles = rs if roles is None else roles & rs
+            if not roles:
+                return []
+        return sorted(roles)
+
+    def _unconditional_universals(self, tail, s):
+        # the ids of the clauses top <= A s.D for all D of tail, or None if one is missing
+        univs = []
+        for D in sorted(tail):
+            node = frozenset(['A', s, D])
+            if not self.has_hyperedge({0}, {node}):
+                return None
+            univs.append(self.get_hyperedge_id({0}, {node}))
+        return univs
 
     def _exists_of(self, D):
         # the existential role literals E s.D (s not in the signature) of the graph
@@ -947,6 +1154,7 @@ class subH(Hypergraph_ont):
                 if e_k in premises:
                     return set([])
                 tail, head, premises = tail | tail_k, head | head_k, premises + (e_k,)
+        base = premises   # the premises of the single-alternative positions (in every conclusion)
         # partial conclusion (tail, head) -> premise edges used for it
         partial = {(tail, head): premises}
         for k in order:
@@ -982,8 +1190,19 @@ class subH(Hypergraph_ont):
                 return set([])
 
         updated_edges = set([])
+        shared = [f"{self.type}:{e_neg}"] + [f"{self.type}:{e_k}" for e_k in base]
+        if len(partial) > 1 and len(shared) > 1:
+            # one Horn atom for the premises common to all conclusions of the scheme (e_neg and
+            # the single-alternative premises), as for D-Prop (sub:propN): recording them with
+            # every conclusion would store |conclusions| x |common premises| references. The
+            # atom is derived exactly from these premises, so every conclusion keeps the same
+            # grounded proofs and proof-tree costs
+            self._scheme_atoms = getattr(self, '_scheme_atoms', 0) + 1
+            atom = f"{self.type}:scheme{self._scheme_atoms}"
+            self.horn_coding.add_inferences(shared, atom)
+            shared = [atom]
         for (tail, head), premises in partial.items():
-            pre_edges = [f"{self.type}:{e_neg}"] + [f"{self.type}:{e_k}" for e_k in premises]
+            pre_edges = shared + [f"{self.type}:{e_k}" for e_k in premises[len(base):]]
             new_id = self.add_derived_clause(tail, head, pre_edges)
             if new_id is not None:
                 updated_edges.add(new_id)
@@ -1281,9 +1500,19 @@ class subH(Hypergraph_ont):
         constraint had all its L_i in S, minimality gives for each i a clause C_i u L_i of F
         whose only true literal is L_i (distinct clauses); the r-Rule conclusion C_1 u ... u C_m
         is in F (or subsumed by a clause of F) and false under v + S: impossible. So v + S
-        satisfies the clauses and the constraints. Hence F0 is equivalent to the projection of
-        clauses + constraints onto the other literals, which Davis-Putnam elimination computes
-        (in any order, with subsumption). For dm: every result clause has a grounded Horn
+        satisfies the clauses and the constraints. Hence F0 is equivalent to the projection P of
+        clauses + constraints onto the other literals. (4) Davis-Putnam elimination (in any
+        order, with subsumption, and with the look-ahead doomed, which only skips clauses all of
+        whose role-free descendants are redundant) computes P up to equivalence, except that the
+        main graph also deletes on the way the clauses with not D of a definer D that no clause
+        refers to any more (prune_unreferenced; e.g. A <= E r.X, X <= bot with Sigma = {A}: the
+        conflict D_X <= bot of F0 is deleted once E r.D_X is gone). D is never resolved upon and
+        never gets a positive occurrence again, so every descendant of a deleted clause contains
+        not D, and no kept clause mentions D. So the result R is Sigma-inseparable from F0, not
+        equivalent to it: F0 entails R (its clauses are role-free consequences of F, by (3)), and
+        a model of R becomes a model of P, hence of F0, by interpreting the deleted definers as
+        empty (definers are not in the signature) (audit round 5: the earlier wording claimed
+        equivalence). For dm: every result clause has a grounded Horn
         proof by sound inferences (A-Rule steps and the constraints, consequences of their
         conflicts), so the traced axioms entail it. The conflict top <= bot is not a pattern:
         it subsumes every clause (simplify)."""
@@ -1320,8 +1549,16 @@ class subH(Hypergraph_ont):
         eliminated with the A-rule (Davis-Putnam style: all resolvents on A are added, then the
         clauses with A are removed; singleton conflicts are propagated on the way, see
         propagate_singleton_conflicts), and the r-Rule is applied until nothing new is derived.
-        Afterwards every clause not D_1 u ... u not D_n entailed by the clauses is subsumed by a
-        clause of this form in the hypergraph, or the hypergraph contains top <= bot.
+        Afterwards every conflict not D_1 u ... u not D_n entailed by the clauses that get_result
+        can export for the role r of the graph (Def. 4 (i)) is subsumed by a conflict of the
+        hypergraph (also exportable: a non-empty subset of an exportable set is exportable), or
+        the hypergraph contains top <= bot. Only those conflicts (and those their derivations
+        need) are complete: the pruning of unusable and useless definer sets (unusable_definers)
+        does not derive conflicts that can neither be exported nor consumed by an r-Rule step
+        with a usable conclusion, e.g. D_1 n D_2 <= bot for two existential-only definers
+        E r.D_1, E r.D_2 with disjoint fillers (entailed, but the two r-successors may differ).
+        Without the pruning (definer_literals None) every entailed conflict is subsumed (audit
+        round 5: the earlier wording claimed this for every conflict).
 
         A role-isolation graph pre[r] stops as soon as it has top <= bot (Contradiction): then
         the clauses, hence O, are inconsistent, and get_result exports the empty conflict
@@ -1414,9 +1651,26 @@ class subH(Hypergraph_ont):
         E = self.D2CD.exprs
         return self.concept_node(E.factor(set_counjunct)), list_edges
 
-    def D_prop_one_D(self, D, conjunct_tail, edgesGenerateConjunctTail):
+    def role_literals_by_definer(self):
+        """definer D -> the role literals Q r.D (r in the signature) that are nodes of the graph.
+        D-Prop creates no role literal (it replaces them by concept tokens), so an index built
+        before it stays a superset of the literals present (D_prop_one_D checks has_node)."""
+        index = {}
+        for n in self.get_node_set():
+            if isinstance(n, frozenset):
+                D, r = self.get_role_and_definer(n)
+                if r in self.sig_r:
+                    index.setdefault(D, []).append(n)
+        return index
+
+    def D_prop_one_D(self, D, conjunct_tail, edgesGenerateConjunctTail, literals=None):
         # conjunct_tail (graph node of get_conjunct_tail_for_one_D): conjunction of all C of the
         # form:  \neg D  \sqcup C
+        # literals: the role literals Q r.D (r in the signature) that may be nodes of the graph
+        # (role_literals_by_definer); default: all of them, by scanning the signature roles
+        if literals is None:
+            literals = [frozenset([q, r, D]) for r in self.sig_r for q in ('E', 'A')]
+        literals = sorted((n for n in literals if self.has_node(n)), key=_node_key)
         E = self.D2CD.exprs
         filler = self.node_expr(conjunct_tail)
         # one Horn atom for the clauses of D (shared by all parents: recording them for every
@@ -1429,24 +1683,16 @@ class subH(Hypergraph_ont):
 
         # first delete all tautology coursed by replacing D to \top in Ar.D
         if not self.has_node(D):
-            for r in self.sig_r:
-                ArD = frozenset(['A', r, D])
-                if self.has_node(ArD):
-                    # replacing D to \top in Ar.D create tautology, which can be deleted directly
-                    self.remove_node(ArD)
+            for ArD in [n for n in literals if 'A' in n]:
+                # replacing D to \top in Ar.D create tautology, which can be deleted directly
+                self.remove_node(ArD)
+            literals = [n for n in literals if 'E' in n]
 
-        for r in self.sig_r:
-            ErD = frozenset(['E', r, D])
-            ArD = frozenset(['A', r, D])
-
+        for QrD in literals:
             # obtain all edges with node Qr.D
             edgesQrD = set([])
-
-            if self.has_node(ArD):
-                edgesQrD.update(self.get_backward_star(ArD))
-
-            if self.has_node(ErD):
-                edgesQrD.update(self.get_backward_star(ErD))
+            if self.has_node(QrD):
+                edgesQrD.update(self.get_backward_star(QrD))
 
             log('edges:', edgesQrD)
 
@@ -1507,6 +1753,7 @@ class subH(Hypergraph_ont):
         processed_candidate = set([])
         invalid_candidate = set([])
         definers2OtherDefinersInHead = {}
+        literals = self.role_literals_by_definer()
         while definerCandidates:
             definerUpdate = set([])
 
@@ -1514,7 +1761,7 @@ class subH(Hypergraph_ont):
                 D_conjunct_tail, list_edges = self.get_conjunct_tail_for_one_D(D)
                 log("definer propogation:", D, D_conjunct_tail, list_edges)
                 if D_conjunct_tail:
-                    self.D_prop_one_D(D, D_conjunct_tail, list_edges)
+                    self.D_prop_one_D(D, D_conjunct_tail, list_edges, literals.get(D, ()))
                     processed_candidate.add(D)
                 elif D_conjunct_tail == False:
                     definers2OtherDefinersInHead[D] = list_edges
