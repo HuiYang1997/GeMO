@@ -1748,6 +1748,21 @@ class ExprTable:
                 continue
             minimal.append(c)
             batch.append(c)
+        # (P u T) n (Q u (S n T)) = (P u T) n (Q u S) n (Q u T), and dually.
+        # Expose T for factoring only when saving a copy of T pays for duplicating Q.
+        # Two disjoint binary clauses become three, once per request to factor.
+        # This is an equivalence even before C_D substitution, so all proofs still apply.
+        if (depth < self.MERGE_DEPTH and len(minimal) == 2 and all(len(c) == 2 for c in minimal)
+                and minimal[0].isdisjoint(minimal[1])):
+            for a, b in (minimal, minimal[::-1]):
+                for x in sorted(b, key=self.digest.__getitem__):
+                    node = self.nodes[x]
+                    if node[0] != kind or len(node[1]) != 2:
+                        continue
+                    q, = b - {x}
+                    if q not in node[1] and any(self.length[t] > self.length[q] for t in a & node[1]):
+                        pair = sorted(node[1], key=self.digest.__getitem__)
+                        return self._factor([a] + [frozenset((q, y)) for y in pair], depth, kind)
         return self._factor(minimal, depth, kind)
 
     def _factor(self, cls, depth, kind='and'):

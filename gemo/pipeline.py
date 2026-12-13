@@ -164,12 +164,34 @@ class traversalH(resolution):
         self.sub_H.id2role = self.id2role
         self.sub_H.D2CD = copy.deepcopy(self.D2CD)
 
+        # After role isolation, identify existential definers of retained roles with
+        # equal C_D. Otherwise resolving a conflict of n fillers each used under two
+        # roles can produce 2^n copies. Select cl_Sigma on the original occurrences
+        # first. The added conflicts only mention definers of forgotten roles.
+        #
+        # A model of the renamed graph satisfies the original graph when each copy
+        # is interpreted as its representative (Sigma unchanged). Conversely
+        # the substitution D := C_D makes each renamed premise identical to its original,
+        # so O entails gm and gm*, and the traced dm entails gm*. For a shared D,
+        # conD-Elim tests each role and D-Prop replaces all its existential literals.
+        first, rename = {}, {}
+        for node in sorted(self.cl_sigma_role_literals, key=_node_key):
+            D, r = self.get_role_and_definer(node)
+            if 'E' in node and r in self.signature_r:
+                rep = first.setdefault(self.D2CD.expr[D], D)
+                if rep != D:
+                    rename[D] = rep
+                    rename[node] = frozenset(('E', r, rep))
+
         # copy hyperedges, in creation order (run-independent: it fixes the ids of the copies)
         for e in sorted(Pe, key=_edge_order):
             e_tail, e_head = self.get_hyperedge_tail(e), self.get_hyperedge_head(e)
             # ignore all edges that contain literals of the form "\neg D" such that
             #           there exists D1 such that D \prec D1, Rol(D1) all not in Signature
             if not {n for n in e_tail if self.Rol_D_parents_all_not_in_Sig(n)}:
+                if rename:
+                    e_tail = {rename.get(n, n) for n in e_tail}
+                    e_head = {rename.get(n, n) for n in e_head}
                 self.sub_H.add_hyperedge(e_tail, e_head)
                 self.sub_H.r_appeared.update({self.get_role(n) for n in e_head if self.get_role(n)})
 
@@ -206,10 +228,10 @@ class traversalH(resolution):
         log("subH r_appear:", len(self.sub_H.r_appeared))
         log("subH edges:", len(self.sub_H.get_hyperedge_id_set()))
 
-        ## update self.sub_H.D2Qr
-        for D in self.D2QrD:
-            if self.sub_H.has_node(D):
-                self.sub_H.D2QrD[D] = {D2Qr for D2Qr in self.D2QrD[D] if self.sub_H.has_node(D2Qr)}
+        # Index the actual literals after renaming (prune_unreferenced needs all of them).
+        for n in self.sub_H.get_node_set():
+            if isinstance(n, frozenset):
+                self.sub_H.D2QrD.setdefault(self.get_concept(n), set()).add(n)
         if frozenset() not in set_conjunctD:
             # (with top <= bot, simplify deletes every other clause)
             self.sub_H.eliminate_roles()
@@ -311,6 +333,7 @@ class traversalH(resolution):
 
         # all_edges: record all conjunct D applied for rule conjD-ELim
         all_edges = copy.deepcopy(edgesCandidate)
+        edgesCandidate -= self.sub_H.isolated_choices(edgesCandidate)
         while True:
             newEdges = set([])
             # in creation order (run-independent: of equal conclusions the first derivation

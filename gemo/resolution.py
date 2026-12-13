@@ -730,6 +730,35 @@ class subH(Hypergraph_ont):
                 cost += 1
         return cost
 
+    def prune_joint_resolvents(self, names):
+        """Look ahead at the two most expensive single-positive disjuncts G,H of
+        a wide clause C u G u H before cheaper pivots multiply it. If no clause
+        contains both negatives, eliminating G then H replaces their clauses by
+        exactly C u B_i u F_j for not G u B_i and not H u F_j. When all are
+        tautologies or subsumed (necessarily by pivot-free clauses), dropping the
+        common clause gives the same projection: both names then occur only
+        negatively. This is ordinary concept forgetting with no new proof needed
+        for gm, gm* or dm. An inconclusive test leaves the graph untouched.
+        """
+        for e in sorted(self._hyperedge_attributes, key=_edge_order):
+            if len(self.fhead(e)) < 3:
+                continue
+            pivots = [n for n in self.fhead(e) & names
+                      if len(self._backward_star[n]) == 1 and len(self._forward_star[n]) > 1]
+            if len(pivots) < 3:
+                continue
+            g, h = sorted(pivots, key=lambda n: (-len(self._forward_star[n]), n))[:2]
+            gs, hs = self._forward_star[g], self._forward_star[h]
+            if len(gs) * len(hs) > self.ELIMINATION_COST_LIMIT or not gs.isdisjoint(hs):
+                continue
+            for i, j in product(sorted(gs, key=_edge_order), sorted(hs, key=_edge_order)):
+                t = (self.ftail(e) | self.ftail(i) | self.ftail(j)) - {g, h}
+                u = (self.fhead(e) | self.fhead(i) | self.fhead(j)) - {g, h}
+                if t.isdisjoint(u) and self.find_subsumer(t, u) is None:
+                    break
+            else:
+                self.remove_hyperedge(e)
+
     def eliminate_names(self, names):
         """Eliminate the concept names (A-rule, Davis-Putnam style: all resolvents on A are added,
         then the clauses with A are removed). The order does not change the result up to
@@ -761,12 +790,13 @@ class subH(Hypergraph_ont):
                 cost[n] = c
                 heapq.heappush(heap, c)
 
-        propagate = self.type != 'sub'
-        collect = not propagate and self._role_vars is None
+        propagate = self.type != 'sub' and self._role_vars is None
+        collect = self.type == 'sub' and self._role_vars is None
         if propagate:
             self.propagate_singleton_conflicts(
                 [e for e in self._backward_star.get(-1, ()) if self._is_conflict_tail(self.ftail(e))])
         elif collect:
+            self.prune_joint_resolvents(names)
             self.delete_unreachable(names)
         work = 0
         for n in sorted(names, key=_node_key):
@@ -787,7 +817,7 @@ class subH(Hypergraph_ont):
             self.remove_node(n)
             if propagate:
                 touched |= self.propagate_singleton_conflicts(new_edges)
-            else:
+            elif self.type == 'sub':
                 for e in sorted(new_edges, key=_edge_order):
                     touched |= self.backward_subsume(e, removed)
                 touched |= self.prune_unreferenced(removed)
@@ -1166,8 +1196,8 @@ class subH(Hypergraph_ont):
              (_pairwise_support; e.g. two positions whose alternatives are pairwise
              incompatible, which 2. cannot see); then 2. again, to a fixpoint;
           3. the conclusions are built position by position: the positions with a single
-             alternative first, folded into one partial conclusion, then the others by
-             increasing number of alternatives. A partial conclusion P is dropped if P | M is
+             alternative first, folded into one partial conclusion, then the others in the
+             order below. A partial conclusion P is dropped if P | M is
              hopeless, and equal partial conclusions are merged and the partial conclusions
              kept subsumption-minimal: completing a weaker one adds the same residual
              literals, so its conclusions are subsumed by those of the stronger one (or, if the
@@ -1239,7 +1269,20 @@ class subH(Hypergraph_ont):
                 return set([])
         m_tail, m_head = frozenset(m_tail), frozenset(m_head)
 
-        order = sorted(range(len(alternatives)), key=lambda k: (len(alternatives[k]), k))
+        def priority(k):
+            # Try positions whose choices interact with other clauses before multiplying
+            # out private choices. E.g. blockers U_i n V_j n W_k <= bot can rule out all
+            # triples even though every pair has support. Only permutes the same product:
+            # the subsumption argument in step 3 holds for any order, with the actual
+            # premises still recorded for each conclusion.
+            alts = alternatives[k]
+            if len(alts) == 1:
+                return (0, 1)
+            shared = any(len(self._forward_star[n]) + len(self._backward_star[n]) > 1
+                         for _, t, h in alts for n in (t - m_tail) | (h - m_head))
+            return (1 if shared else 2, len(alts))
+
+        order = sorted(range(len(alternatives)), key=priority)
         # the single-alternative positions: their premises (base) are in every conclusion, and
         # are stored once, not in every partial conclusion (audit round 6: m conclusions with
         # n common premises stored m x n premise references)
@@ -1409,6 +1452,51 @@ class subH(Hypergraph_ont):
             for list_nodes in self.role_rule_premise_patterns(e_tail, r):
                 updated_edges.update(self.apply_role_rule(list_nodes, e))
         return updated_edges
+
+    def isolated_choices(self, conflicts):
+        """Op1 for C <= E r.D_1 u ... u E r.D_n, B_i <= A r.F_i, D_i n F_i <= bot,
+        with C and B_i conjunctions of concept names. Each definer occurs only in
+        its one restriction and its one conflict. Thus no other scheme can use
+        these premises or introduce these definers. The full conclusion C n B_1
+        n ... n B_n <= bot is n successive conD-Elim steps (record all premises).
+        Every proper subset leaves an E r.D_i and is subsumed by the original C
+        clause once D-Prop replaces these unconstrained fillers by top. So gm*
+        is equivalent, gm was already computed, and dm needs no skipped proof.
+        Return the conflicts to skip in the ordinary loop (still deleted by Op1).
+        """
+        groups = {}
+        for c in sorted(conflicts, key=_edge_order):
+            ds = self.ftail(c)
+            if len(ds) != 2 or any(len(self._forward_star[d]) != 1 or len(self.D2QrD.get(d, ())) != 1
+                                  for d in ds):
+                continue
+            a, x = sorted((next(iter(self.D2QrD[d])) for d in ds), key=lambda n: 'E' in n)
+            if 'A' not in a or 'E' not in x or self.get_role(a) != self.get_role(x):
+                continue
+            if any(len(self._backward_star.get(n, ())) != 1 for n in (a, x)):
+                continue
+            b, = self._backward_star[a]
+            p, = self._backward_star[x]
+            if self.fhead(b) == {a} and all(isinstance(n, int) for n in self.ftail(b)):
+                groups.setdefault(p, []).append((c, b))
+
+        done = set()
+        for p, pairs in groups.items():
+            # Each matched existential is unique, so equality covers the whole head.
+            if len(pairs) < 2 or len(pairs) != len(self.fhead(p)):
+                continue
+            if len({self.get_role(n) for n in self.fhead(p)}) != 1:
+                continue
+            if not all(isinstance(n, int) for n in self.ftail(p)):
+                continue
+            tail = set(self.ftail(p))
+            premises = [f"sub:{p}"]
+            for c, b in pairs:
+                tail.update(self.ftail(b))
+                premises.extend((f"sub:{c}", f"sub:{b}"))
+                done.add(c)
+            self.add_derived_clause(tail, {-1}, premises)
+        return done
 
     def D_Elim_for_e(self, e, avaliable_r):
         # conD-Elim (Op1) with the clause e = not D_1 u ... u not D_n, for the roles in avaliable_r:
@@ -1644,11 +1732,30 @@ class subH(Hypergraph_ont):
             self._exists_by_role = None
             self._role_vars = None
 
+    def fixed_role_patterns(self):
+        """In pre[r] after concept elimination, try ordered elimination for a disjunction
+        of role literals. If no definer under a remaining role occurs negatively outside
+        pure conflicts, no r-Rule conclusion can supply a new pattern: its tail is a union
+        of tails of role premises. Thus the fixed-pattern proof of eliminate_roles applies.
+        No unreferenced definers are pruned here. The projection consists solely of negative
+        definer clauses, so every entailed conflict has a subsumer in it (set just its
+        definers true). As in r_Res, unusable tails cannot contribute to an exportable
+        conflict: resolution on role literals never removes a negative definer. Every
+        constraint and resolvent has the same sound Horn justification as in the main graph.
+        """
+        if not any(len(self.fhead(e)) > 1 for e in self._hyperedge_attributes):
+            return False
+        fillers = {self.get_concept(n) for n, star in self._backward_star.items()
+                   if star and isinstance(n, frozenset)}
+        return all(self.fhead(e) == {-1} or fillers.isdisjoint(self.ftail(e))
+                   for e in self._hyperedge_attributes)
+
     def resolution(self, new_edges):
         """Saturation used to compute D_Sigma(O) (paper, Lemma 1): all concept names are
         eliminated with the A-rule (Davis-Putnam style: all resolvents on A are added, then the
         clauses with A are removed; singleton conflicts are propagated on the way, see
-        propagate_singleton_conflicts), and the r-Rule is applied until nothing new is derived.
+        propagate_singleton_conflicts), then r-Rule saturation (or its projection onto
+        conflicts when fixed_role_patterns applies).
         Afterwards every conflict not D_1 u ... u not D_n entailed by the clauses that get_result
         can export for the role r of the graph (Def. 4 (i)) is subsumed by a conflict of the
         hypergraph (also exportable: a non-empty subset of an exportable set is exportable), or
@@ -1676,7 +1783,11 @@ class subH(Hypergraph_ont):
             self.deleteRedundantEdges()
 
             if self.has_node(-1):
-                self.r_Res()
+                if self.type != 'sub' and self.fixed_role_patterns():
+                    self.eliminate_roles()
+                    self.deleteRedundantEdges()
+                else:
+                    self.r_Res()
         except Contradiction:
             pass
         return
