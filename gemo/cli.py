@@ -502,12 +502,13 @@ def _fixed_hash_seed():
             "from gemo.cli import main; raise SystemExit(main())")
     env = dict(os.environ, PYTHONHASHSEED="0")
     try:
-        sys.stdout.flush()
-        sys.stderr.flush()
+        for stream in (sys.stdout, sys.stderr):   # (None when the descriptor is closed)
+            if stream is not None:
+                stream.flush()
         os.execve(sys.executable, [sys.executable] + subprocess._args_from_interpreter_flags()
                   + ["-c", code] + sys.argv[1:], env)
-    except OSError:
-        return   # (cannot re-execute: run as is)
+    except (OSError, ValueError):
+        return   # (cannot re-execute or flush: run as is)
 
 
 def main(argv=None):
