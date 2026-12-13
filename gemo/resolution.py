@@ -432,7 +432,9 @@ class subH(Hypergraph_ont):
         for a and a' alternatives, which is the number of clauses that eliminating these two
         literals would make from this clause) are always done, further passes and pairs share
         DOOMED_TEST_LIMIT more tests each (audit round 6: a fixed bound of 128 tests gave up on
-        12 x 11 incompatible alternatives, or on more than 128 alternatives in all)."""
+        12 x 11 incompatible alternatives, or on more than 128 alternatives in all). The pair test
+        has its own budget, so it is done even when the passes used theirs up (audit round 7);
+        its first pair is that of the two largest positions left."""
         rv = self._role_vars
         if not rv:
             return False
@@ -497,8 +499,12 @@ class subH(Hypergraph_ont):
                             return True
                         changed = True
             if budget[0] <= 0:
-                return False
+                # the fixpoint budget is used up: keep the untested alternatives (hopeless
+                # returned None for them) and go on with the pair test, which has its own budget
+                # (audit round 7: returning here skipped the complete first-pair test)
+                break
         positions = [alts for alts in positions if len(alts) > 1]
+        positions.sort(key=lambda alts: -len(alts))     # stable: run-independent order
         budget[0] = self.DOOMED_TEST_LIMIT + (len(positions[0]) * len(positions[1]) if len(positions) > 1 else 0)
         for j in range(len(positions)):
             for k in range(j + 1, len(positions)):
@@ -926,8 +932,20 @@ class subH(Hypergraph_ont):
                             jobs.append((n, [c] + univs))
             for node, premises in jobs:
                 pre = [f"{self.type}:{x}" for x in premises]
-                for p in sorted(self._backward_star.get(node, ()), key=_edge_order):
-                    if not self.has_hyperedge_id(p) or p in premises:
+                targets = [p for p in sorted(self._backward_star.get(node, ()), key=_edge_order)
+                           if p not in premises]
+                if len(targets) > 1 and len(pre) > 1:
+                    # one Horn atom for the premises shared by all conclusions (the conflict and
+                    # its universal cover), as in apply_role_rule: recording them with every
+                    # conclusion stored |targets| x |premises| references (audit round 7). The
+                    # atom is derived exactly from these premises, so every conclusion keeps the
+                    # same grounded proofs and proof-tree costs
+                    self._scheme_atoms = getattr(self, '_scheme_atoms', 0) + 1
+                    atom = f"{self.type}:scheme{self._scheme_atoms}"
+                    self.horn_coding.add_inferences(pre, atom)
+                    pre = [atom]
+                for p in targets:
+                    if not self.has_hyperedge_id(p):
                         continue
                     t, h = self.ftail(p), self.fhead(p)
                     new_id = self.add_derived_clause(t, h - {node}, pre + [f"{self.type}:{p}"])

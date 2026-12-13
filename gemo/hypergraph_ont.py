@@ -766,16 +766,25 @@ class Hypergraph_ont(DirectedHypergraph):
         # (E r.(C_1 u ... u C_m) = E r.C_1 u ... u E r.C_m, down chains of restrictions), L the
         # conjunction of its universal paths (dually, exact), so that A <= E r.(P u Q) is seen to
         # entail A <= E r.(P u Q u B), the merge of E r.P u E r.(Q u B), and
-        # A <= E r.E s.(P u Q) to entail A <= E r.E s.(P u Q u B)
-        signed = {}
-        for key in best:
-            lhs, rhs = key
-            signed[key] = frozenset([(0,) + p for p in E.side_paths(lhs, 'all')]
-                                    + [(1,) + p for p in E.side_paths(rhs, 'some')])
-        keep = minimal_sets(signed, lambda key: (E.digest[key[0]], E.digest[key[1]]))
+        # A <= E r.E s.(P u Q) to entail A <= E r.E s.(P u Q u B). A restriction with too many
+        # paths is split one level only (_paths), and two splits of different depth are not
+        # comparable (audit round 7: E r.E s.P, path (rs, P), does not show that it entails
+        # E r.(E s.P u Z) split one level, (r, E s.P)), so the axioms are compared twice: first
+        # with every restriction split one level (as in audit round 5), then, among the axioms
+        # left, with the paths. Each comparison is exact and drops only axioms entailed by one
+        # that it keeps, so the result entails every axiom; an axiom dropped by the comparison
+        # of one level (round 5) is never written
+        order = lambda key: (E.digest[key[0]], E.digest[key[1]])
+        keep = list(best)
+        for deep in (False, True):
+            signed = {}
+            for key in keep:
+                lhs, rhs = key
+                signed[key] = frozenset([(0,) + p for p in E.side_paths(lhs, 'all', deep)]
+                                        + [(1,) + p for p in E.side_paths(rhs, 'some', deep)])
+            keep = minimal_sets(signed, order)
         # write in an order independent of hyperedge creation (which follows set iteration)
-        return [best[key][1] for key in
-                sorted(keep, key=lambda key: (E.digest[key[0]], E.digest[key[1]]))]
+        return [best[key][1] for key in sorted(keep, key=order)]
 
     def hypergraph2ont(self, path_ont=None, type='idForm'):
         if not path_ont:
@@ -1023,19 +1032,20 @@ class ExprTable:
         self.ids = {}
         self.nodes = []
         self.length = []
-        self.derived = []   # created inside a request (by merging), see MERGE_BUDGET
         self._active = False    # inside a request (see _request)
         self._roots = None      # operands of the current request, until its size is counted
+        self._extra = None      # budget of the current request beyond MERGE_BUDGET, once counted
         # stable (run-independent) sort key, used to make choices deterministic without
         # rendering: ids depend on creation order, which depends on set iteration order
         self.digest = []
         self._text = {}
         self._ofn = {}      # rendered strings of the small nodes only (see ofn)
         self._parsed = {}
-        self._jmemo = {}    # (kind, operand ids) -> complete result of _junction
-        self._cutmemo = {}  # ((kind, operand ids), depth) -> result of _junction left incomplete
+        self._reqmemo = {}  # request key -> result of the request (see _request)
+        self._jmemo = {}    # (kind, operand ids) -> complete result of _junction (one request)
+        self._cutmemo = {}  # ((kind, operand ids), depth) -> incomplete result (one request)
         self._cuts = 0      # number of merges / factorings skipped so far (budget, depth)
-        self._pathmemo = {}     # (node, quantifier) -> paths (_paths)
+        self._pathmemo = {}     # (node, quantifier, deep) -> paths (_paths)
         self._pathcount = {}    # quantifier -> node -> number of paths (_path_count)
         self._prefixes = {}     # (prefix, role) -> prefix id (_prefix_id)
         self.merge_budget = self.MERGE_BUDGET
@@ -1060,7 +1070,6 @@ class ExprTable:
         self.ids[node] = i
         self.nodes.append(node)
         self.length.append(length)
-        self.derived.append(self._active)
         self.digest.append(hashlib.sha1(key.encode('utf-8')).hexdigest())
         return i
 
@@ -1079,57 +1088,72 @@ class ExprTable:
     # (_junction, _factor share this budget); deeper ones are kept apart, which is equivalent
     # too (bounds the recursion)
     MERGE_DEPTH = 150
-    # number of distinct (not memoised) restriction merges that one request may perform: the
-    # memo only helps for equal operand sets, and a DAG of linear size can request exponentially
-    # many different merges (audit round 5: universal fillers that collect a different subset of
-    # obligations along every path); beyond it restrictions are kept apart, which is equivalent
-    # too. The budget is per request (_request), not per table (audit round 6: a table-wide
-    # budget used up by one part of the ontology, or by the statistics of gm, disabled the
-    # merges of every later expression, e.g. the factoring A u.(P u F) n A u.(Q u F) =
-    # A u.((P n Q) u F) of a linear chain, whose output became exponential): the merges of a
-    # request do not depend on unrelated earlier requests. A request may perform
-    # max(MERGE_BUDGET, MERGE_FACTOR * S) merges, S the number of *input* nodes (created by the
-    # callers, not by a request) in the DAG below its operands, counted only once MERGE_BUDGET is
-    # used up. Nodes created by merging are not counted: they would let the budget grow
-    # geometrically along a chain of requests that each take the previous result as operand.
-    # S is at most the number of input nodes, so the extra work stays polynomial: per request,
-    # at most MERGE_FACTOR times the number of input nodes merges (each followed by a factoring
-    # of polynomial cost) and one traversal of the table.
+    # number of distinct (not memoised) restriction merges that one request may perform for each
+    # role group of its top level: the memo only helps for equal operand sets, and a DAG of
+    # linear size can request exponentially many different merges (audit round 5: universal
+    # fillers that collect a different subset of obligations along every path); beyond it
+    # restrictions are kept apart, which is equivalent too. The budget belongs to a request
+    # (_request), not to the table (audit round 6: a table-wide budget used up by one part of
+    # the ontology, or by the statistics of gm, disabled the merges of every later expression,
+    # e.g. the factoring A u.(P u F) n A u.(Q u F) = A u.((P n Q) u F) of a linear chain, whose
+    # output became exponential), and every role group of its top level has its own (audit
+    # round 7: a costly group used up the budget of an independent, cheap one). It is
+    # max(MERGE_BUDGET, MERGE_FACTOR * N), N the number of concept names in the DAG below the
+    # operands of the request (counted only once MERGE_BUDGET is used up): merging creates no
+    # names, so the budget does not grow along a chain of requests that each take the previous
+    # result as operand, and N is at most the number of names of the input, so the work stays
+    # polynomial: per request, at most (number of top-level role groups) * MERGE_FACTOR * N
+    # merges (each followed by a factoring of polynomial cost) and one traversal of the table.
+    #
+    # The result of a request depends on its operands only (audit round 7: it depended on the
+    # order of the requests, which follows set iteration, so runs of one input could differ):
+    # the budget is a function of the operands, the memos of merges are local to the request
+    # (a result memoised by an earlier request would be used without spending the budget that
+    # computing it costs, and an incomplete one was computed with another budget), and the work
+    # is done in an order that does not depend on node ids (role groups by role, clauses of a
+    # factoring by size and digest, _factor_clauses), which depend on creation order. Results of
+    # whole requests are memoised (_reqmemo), which is consistent for that reason.
     MERGE_BUDGET = 1000
     MERGE_FACTOR = 8
 
-    def _request(self, fn, roots, *args):
+    def _request(self, fn, key, roots, *args):
         """fn(*args) as one request: a call of conj, disj or factor from outside the table (the
-        calls made while computing it belong to it); roots: its operands (node ids), for the
-        budget. Results are memoised across requests only if complete (no merge or factoring
-        was skipped for the budget or MERGE_DEPTH): such a result depends on the operands only,
-        not on the budget or depth at which it was computed. Incomplete results are memoised
-        with their depth, so that a request repeated later gets the same expression."""
+        calls made while computing it belong to it); key: its arguments, for the memo of
+        requests; roots: its operands (node ids), for the budget. The memos of merges
+        (_jmemo, _cutmemo) live for one request; the result of the request, a function of its
+        operands only (see MERGE_BUDGET), is memoised by key."""
         if self._active:
             return fn(*args)
+        res = self._reqmemo.get(key)
+        if res is not None:
+            return res
         self._active = True
         self.merge_budget = self.MERGE_BUDGET
-        self._roots = roots
+        self._roots, self._extra = roots, None
+        self._jmemo, self._cutmemo = {}, {}
         try:
-            return fn(*args)
+            res = fn(*args)
         finally:
             self._active = False
-            self._roots = None
+            self._roots = self._extra = None
+            self._jmemo, self._cutmemo = {}, {}
+        self._reqmemo[key] = res
+        return res
 
     def _budget_left(self):
-        # True if the current request may perform one more merge (see MERGE_BUDGET)
+        # True if the current role group may perform one more merge (see MERGE_BUDGET)
         if self.merge_budget > 0:
             return True
-        if self._roots is not None:
+        if self._extra is None:
             seen, stack = set(), list(self._roots)
             while stack:
                 x = stack.pop()
                 if x not in seen:
                     seen.add(x)
                     stack.extend(self._children(self.nodes[x]))
-            self._roots = None
-            inputs = sum(1 for x in seen if not self.derived[x])
-            self.merge_budget = self.MERGE_FACTOR * inputs - self.MERGE_BUDGET
+            names = sum(1 for x in seen if self.nodes[x][0] == 'name')
+            self._extra = max(0, self.MERGE_FACTOR * names - self.MERGE_BUDGET)
+            self.merge_budget += self._extra
         return self.merge_budget > 0
 
     def _junction(self, kind, cs, depth=0):
@@ -1185,6 +1209,9 @@ class ExprTable:
                     groups.setdefault(node[1], []).append(c)
             for role, group in sorted(groups.items()):
                 if len(group) > 1:
+                    if depth == 0:
+                        # every role group of the top level has its own budget (MERGE_BUDGET)
+                        self.merge_budget = self.MERGE_BUDGET + (self._extra or 0)
                     if depth >= self.MERGE_DEPTH or not self._budget_left():
                         self._cuts += 1     # kept apart (equivalent)
                         continue
@@ -1205,7 +1232,7 @@ class ExprTable:
 
     def conj(self, cs):
         cs = list(cs)
-        return self._request(self._junction, cs, 'and', cs)
+        return self._request(self._junction, ('and', frozenset(cs)), cs, 'and', cs)
 
     def operands(self, c, kind):
         node = self.nodes[c]
@@ -1225,36 +1252,65 @@ class ExprTable:
         rhs is top, lhs = rhs, a conjunct of lhs is covered or a disjunct of rhs is implied
         (lhs n c = lhs, rhs u d = rhs). E.g. (P u not Q) n Q <= P, and ((P n Q) u R) <= P u R, a
         defining clause of a definer with C_D = (P n Q) u R once D is replaced by C_D (factor).
-        Restrictions are compared split (paths; audit round 6: merging E r.P u E r.Q into
-        E r.(P u Q) hid the complement of A r.(not P)): rhs is the disjunction of the existential
-        paths of R (E r_1. ... E r_k. a), lhs the conjunction of the universal paths of L, and an
-        existential restriction x = E r_1. ... a_1 u ... u E r_1. ... a_m (its paths) is covered
-        if each of its paths E rs.a is a path of R or A rs.(not a) is a path of L (then
-        lhs n E rs.a <= rhs); dually a universal restriction is implied if each of its universal
-        paths A rs.a is a path of L or E rs.(not a) is one of R. The recursion is bounded
-        (TAUTOLOGY_DEPTH, TAUTOLOGY_WORK; beyond, not covered / implied) and memoised per call,
-        so it is linear in the DAG it visits (and the paths, see _paths)."""
+        Restrictions are also compared path by path (audit round 6: merging E r.P u E r.Q into
+        E r.(P u Q) hid the complement of A r.(not P)), down the restrictions themselves (audit
+        round 7: a comparison of enumerated paths needs both sides split to the same depth, which
+        a large DAG prevents). For a role word w, let R_w be the concepts reached from R by w
+        through existential restrictions (R_() = R; for E r.C in R_w, the disjuncts of C are in
+        R_wr), so E w.y <= rhs for y in R_w; and L_w those reached from L through universal
+        restrictions, so lhs <= A w.y for y in L_w. A concept y reached by w inside an
+        existential restriction x (x itself by the empty word, then the disjuncts of the
+        filler of an existential restriction y by wr) is covered (lhs n E w.y <= rhs) if y is
+        in R_w, its complement is in L_w, or y is an existential restriction E r.C all of whose
+        disjuncts of C are covered at wr (E w.E r.(C_1 u ... u C_m) = E wr.C_1 u ... u E wr.C_m);
+        x is covered if it is covered at the empty word. Dually for an implied universal
+        restriction, with L_w and R_w exchanged. The recursion is bounded (TAUTOLOGY_DEPTH,
+        TAUTOLOGY_WORK; beyond, not covered / implied), memoised per call (the result for y at
+        w depends on w only through R_w and L_w) and visits operands in digest order, so its
+        result does not depend on node ids."""
         if lhs == self.BOT or rhs == self.TOP or lhs == rhs:
             return True
         conjuncts, disjuncts = self.operands(lhs, 'and'), self.operands(rhs, 'or')
         if conjuncts & disjuncts:
             return True
-        lpaths = self.side_paths(lhs, 'all')
-        rpaths = self.side_paths(rhs, 'some')
-        memo = {}
+        memo, steps = {}, {}
         work = [self.TAUTOLOGY_WORK]
+        digest = self.digest.__getitem__
 
-        def split(x, covered):
-            # x covered (an existential restriction) / implied (a universal one) by its paths
-            q, mine, other = ('some', rpaths, lpaths) if covered else ('all', lpaths, rpaths)
-            if self.nodes[x][0] != q:
+        def step(reached, q, role):
+            # the concepts reached from those of reached by one more role (through Q role.C)
+            key = (reached, q, role)
+            res = steps.get(key)
+            if res is None:
+                inner = 'or' if q == 'some' else 'and'
+                out = set()
+                for y in reached:
+                    node = self.nodes[y]
+                    if node[0] == q and node[1] == role:
+                        out.update(self.operands(node[2], inner))
+                res = steps[key] = frozenset(out)
+            return res
+
+        def by_path(y, q, mine, other, depth):
+            # y reached by some word w inside a Q-restriction; mine / other: the concepts
+            # reached by w from the side of y (R for q = some) / from the opposite side
+            if y in mine or self._complement_in(y, other) or self._complement_of(y) in other:
+                return True
+            node = self.nodes[y]
+            if node[0] != q or not (mine or other) or depth >= self.TAUTOLOGY_DEPTH:
                 return False
-            for path in self._paths(x, q):
-                if path not in mine:
-                    comp = self._complement_of(path[1])
-                    if comp is None or (path[0], comp) not in other:
-                        return False
-            return True
+            key = (y, mine, other)
+            res = memo.get(key)
+            if res is not None:
+                return res
+            if work[0] <= 0:
+                return False
+            work[0] -= 1
+            inner, dual = ('or', 'all') if q == 'some' else ('and', 'some')
+            mine2, other2 = step(mine, q, node[1]), step(other, dual, node[1])
+            res = memo[key] = all(by_path(c, q, mine2, other2, depth + 1)
+                                  for c in sorted(self.operands(node[2], inner), key=digest))
+            return res
 
         def test(x, covered, depth):
             # covered: lhs n x <= rhs; otherwise implied: lhs <= rhs u x
@@ -1263,27 +1319,30 @@ class ExprTable:
             if res is not None:
                 return res
             mine, other = (disjuncts, conjuncts) if covered else (conjuncts, disjuncts)
-            res = x in mine or self._complement_in(x, other) or split(x, covered)
+            res = x in mine or self._complement_in(x, other)
+            if not res and self.nodes[x][0] == ('some' if covered else 'all'):
+                res = by_path(x, 'some' if covered else 'all', mine, other, 0)
             if not res and depth < self.TAUTOLOGY_DEPTH and work[0] > 0:
                 work[0] -= 1
                 node = self.nodes[x]
                 if node[0] in ('and', 'or'):
                     every = (node[0] == 'or') == covered
+                    ops = sorted(node[1], key=digest)
                     if every:
-                        res = all(test(y, covered, depth + 1) for y in node[1])
+                        res = all(test(y, covered, depth + 1) for y in ops)
                     else:
-                        res = any(test(y, covered, depth + 1) for y in node[1])
+                        res = any(test(y, covered, depth + 1) for y in ops)
             memo[key] = res
             return res
 
-        return (any(test(c, True, 0) for c in conjuncts)
-                or any(test(d, False, 0) for d in disjuncts))
+        return (any(test(c, True, 0) for c in sorted(conjuncts, key=digest))
+                or any(test(d, False, 0) for d in sorted(disjuncts, key=digest)))
 
     # the paths of a restriction are enumerated if there are at most
     # max(PATH_LIMIT, number of nodes of the table) of them (else split one level only)
     PATH_LIMIT = 1000
 
-    def side_paths(self, x, q):
+    def side_paths(self, x, q, deep=True):
         """The paths (_paths) of the disjuncts (q = 'some') / conjuncts (q = 'all') of x
         (owl:Nothing / owl:Thing left out): x is equivalent to their disjunction /
         conjunction."""
@@ -1291,10 +1350,10 @@ class ExprTable:
         out = set()
         for c in self.operands(x, kind):
             if c != neutral:
-                out.update(self._paths(c, q))
+                out.update(self._paths(c, q, deep))
         return out
 
-    def _paths(self, x, q):
+    def _paths(self, x, q, deep=True):
         """The paths of the concept x for q = 'some' (q = 'all'): pairs (prefix, a) such that x
         is equivalent to the disjunction (conjunction) of the concepts Q r_1. ... Q r_k. a, where
         Q is E (A), r_1 ... r_k the roles of the prefix (an id of _prefix, () for k = 0) and a
@@ -1304,8 +1363,8 @@ class ExprTable:
         which a split of one level does not show). Equal paths are equal pairs, so two concepts
         can be compared as sets of paths. A DAG can have exponentially many paths: if x has more
         than max(PATH_LIMIT, number of nodes) paths, the identity is applied at the top level
-        only ((r), C_i), also exact. Cached per node."""
-        key = (x, q)
+        only ((r), C_i), also exact; so it is with deep=False. Cached per node."""
+        key = (x, q, deep)
         res = self._pathmemo.get(key)
         if res is not None:
             return res
@@ -1313,7 +1372,7 @@ class ExprTable:
         inner = 'or' if q == 'some' else 'and'
         if node[0] != q:
             res = frozenset((((), x),))
-        elif self._path_count(x, q, max(self.PATH_LIMIT, len(self.nodes))):
+        elif deep and self._path_count(x, q, max(self.PATH_LIMIT, len(self.nodes))):
             out, seen, stack = set(), set(), [(x, ())]
             while stack:
                 y, prefix = stack.pop()
@@ -1399,7 +1458,7 @@ class ExprTable:
 
     def disj(self, cs):
         cs = list(cs)
-        return self._request(self._junction, cs, 'or', cs)
+        return self._request(self._junction, ('or', frozenset(cs)), cs, 'or', cs)
 
     def parse(self, text):
         """Id of a concept written in the lisp-like syntax (e.g. by render_concept, D-Prop or
@@ -1587,11 +1646,14 @@ class ExprTable:
         the definer has other, unrelated clauses. kind='or': the dual (a disjunction of terms,
         each a conjunction: (L n E_1) u ... u (L n E_k) = L n (E_1 u ... u E_k)). depth: the
         nesting budget used so far (MERGE_DEPTH, shared with _junction)."""
-        clauses = [list(c) for c in clauses]
-        return self._request(self._factor_clauses, [x for c in clauses for x in c], clauses, kind, depth)
+        clauses = [frozenset(c) for c in clauses]
+        return self._request(self._factor_clauses, ('factor', kind, depth, frozenset(clauses)),
+                             [x for c in clauses for x in c], clauses, kind, depth)
 
     def _factor_clauses(self, clauses, kind, depth):
-        cls = sorted(set(frozenset(c) for c in clauses), key=len)
+        # an order independent of node ids (see MERGE_BUDGET): by size, then digests
+        cls = sorted(set(frozenset(c) for c in clauses),
+                     key=lambda c: (len(c), sorted(self.digest[x] for x in c)))
         unit, zero = (self.TOP, self.BOT) if kind == 'and' else (self.BOT, self.TOP)
         if not cls:
             return unit
