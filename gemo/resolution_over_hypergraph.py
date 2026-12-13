@@ -42,13 +42,17 @@ class resolution(Hypergraph_ont):
         return definers
 
     def extract_Dr(self, r, horn_encod, avaliable_edegs):
-        # Horn atoms of this role get their own namespace: edge ids restart at e1 for every role
-        self.sub_H = subH(horn_encod, f'pre[{r}]')
+        # Horn atoms of this role get their own namespace: edge ids restart at e1 for every role.
+        # The graph records its inferences directly in horn_encod (shared, not copied: the
+        # atoms of different roles are distinct, and the roles are processed one after another)
+        self.sub_H = subH(None, f'pre[{r}]')
+        self.sub_H.horn_coding = horn_encod
         assert self.sub_H.horn_coding.answer_literals
         # role literals of every definer in cl(O): clauses whose definers can never form a
         # conflict of D_Sigma(O) are not derived (subH.unusable_definers)
-        self.sub_H.definer_literals = {
-            D: {('E' if 'E' in q else 'A', self.get_role(q)) for q in QrDs} for D, QrDs in self.D2QrD.items()}
+        self.sub_H.definer_literals = self.definer_literals()
+        self.sub_H.definer_parents = self.definer_parents()
+        self.sub_H.iso_role = r
 
         # find all definers that under role restriction "Q r."
         Definers_r = self.Definers_follow_r(r)
@@ -83,6 +87,20 @@ class resolution(Hypergraph_ont):
         log("resulted conjunction of definers:", result_subPe)
 
         return result_subPe
+
+    def definer_literals(self):
+        # definer -> {(Q, role)} of its literals Q role.D in cl(O) (computed once)
+        if getattr(self, '_definer_literals', None) is None:
+            self._definer_literals = {
+                D: {('E' if 'E' in q else 'A', self.get_role(q)) for q in QrDs} for D, QrDs in self.D2QrD.items()}
+        return self._definer_literals
+
+    def definer_parents(self):
+        # definer -> the definers of the tail of the clauses of cl(O) with its literal (direct
+        # parents, D_order)
+        if getattr(self, '_definer_parents', None) is None:
+            self._definer_parents = {D: frozenset(ps) for D, ps in self.D_order.items()}
+        return self._definer_parents
 
     def get_result(self, type='edge_id', r=None):
         """Collect the clauses not D_1 u ... u not D_n of the saturated sub-hypergraph that belong
@@ -121,12 +139,20 @@ class resolution(Hypergraph_ont):
         return result_sube
 
     def delete_redundant_conjunct(self):
-        # keep only the minimal definer sets (paper, Def. 4): a superset of another set is redundant
-        result_sube = sorted(self.result_conjunctD, key=len)
-        kept = []
+        # keep only the minimal definer sets (paper, Def. 4): a superset of another set is
+        # redundant. Sets are taken by increasing size (distinct sets of equal size are never
+        # subsets of each other); a kept set is indexed under one of its definers, and a set is
+        # compared only with the kept sets indexed under one of its own definers
+        result_sube = sorted(self.result_conjunctD, key=lambda s: (len(s), sorted(s)))
+        if result_sube and not result_sube[0]:
+            self.result_conjunctD = {result_sube[0]}
+            return
+        kept, index = [], {}
         for s in result_sube:
-            if not any(k.issubset(s) for k in kept):
-                kept.append(s)
+            if any(k <= s for D in s for k in index.get(D, ())):
+                continue
+            kept.append(s)
+            index.setdefault(min(s), []).append(s)
         self.result_conjunctD = set(kept)
         return
 

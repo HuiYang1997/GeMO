@@ -4,7 +4,7 @@ import hashlib
 from halp.directed_hypergraph import DirectedHypergraph
 from queue import Queue
 from itertools import product
-from .tools import unfold, log
+from .tools import log
 import os
 import re
 import subprocess
@@ -262,8 +262,8 @@ class Hypergraph_ont(DirectedHypergraph):
         # directory for the files exchanged with the jars (created on first use)
         self.workspace = None
 
-        # record the partial order of D
-        # { D: [D1,...]}, D1 \prec D
+        # record the partial order of D (direct parents)
+        # { D: {D1,...}}, D1 \prec D: D1 is a definer of the tail of a clause with Q r.D
         self.D_order = {}
 
     def get_concept_id(self, concept):
@@ -398,28 +398,53 @@ class Hypergraph_ont(DirectedHypergraph):
         numbers = [int(n[1:]) for t, h in clauses for n in t if isinstance(n, str)]
         numbers += [int(self.get_concept(n)[1:]) for t, h in clauses for n in h if isinstance(n, frozenset)]
         next_id = max(numbers, default=0) + 1
+
+        # Indexed once and maintained (instead of rescanning all clauses in every pass):
+        # groups: D -> {(literal Q r.D, parents): set of clause indices};
+        # defs: D -> indices of the clauses with not-D (tails never change, clauses are only
+        # appended). A pass processes the definers shared at its start, in the order of their
+        # numbers, exactly as a rescan would; only definers whose groups gained a context
+        # (children of the copied definitions) can be shared in the next pass.
+        groups, defs = {}, {}
+
+        def index_clause(i):
+            tail, head = clauses[i]
+            parents = frozenset(n for n in tail if isinstance(n, str))
+            for d in parents:
+                defs.setdefault(d, []).append(i)
+            for n in head:
+                if isinstance(n, frozenset):
+                    D = self.get_concept(n)
+                    groups.setdefault(D, {}).setdefault((n, parents), set()).add(i)
+                    dirty.add(D)
+
+        dirty = set()
+        for i in range(len(clauses)):
+            index_clause(i)
         while True:
-            groups = {}
-            for i, (tail, head) in enumerate(clauses):
-                parents = frozenset(n for n in tail if isinstance(n, str))
-                for n in head:
-                    if isinstance(n, frozenset):
-                        groups.setdefault(self.get_concept(n), {}).setdefault((n, parents), []).append(i)
-            shared = {D: g for D, g in groups.items() if len(g) > 1}
+            shared = {D: {k: set(v) for k, v in groups[D].items()} for D in dirty if len(groups[D]) > 1}
+            dirty = set()
             if not shared:
                 return clauses
             for D in sorted(shared, key=lambda d: int(d[1:])):
-                definitions = [(set(t), set(h)) for t, h in clauses if D in t]
+                definitions = [(set(clauses[i][0]), set(clauses[i][1])) for i in sorted(defs.get(D, ()))]
                 keys = sorted(shared[D], key=lambda k: (sorted(map(str, k[0])), sorted(k[1])))
                 for literal, parents in keys[1:]:
                     D_new = f"D{next_id}"
                     next_id += 1
                     _, r = self.get_role_and_definer(literal)
                     Q = 'E' if 'E' in literal else 'A'
+                    new_literal = frozenset([Q, r, D_new])
                     for i in shared[D][(literal, parents)]:
-                        clauses[i][1] = (clauses[i][1] - {literal}) | {frozenset([Q, r, D_new])}
+                        clauses[i][1] = (clauses[i][1] - {literal}) | {new_literal}
+                        group = groups[D][(literal, parents)]
+                        group.discard(i)
+                        if not group:
+                            del groups[D][(literal, parents)]
+                        groups.setdefault(D_new, {}).setdefault((new_literal, parents), set()).add(i)
                     for t, h in definitions:
                         clauses.append([(t - {D}) | {D_new}, set(h)])
+                        index_clause(len(clauses) - 1)
 
     def load(self, file):
         # creat the hypergraph of ontology from clauses
@@ -446,8 +471,8 @@ class Hypergraph_ont(DirectedHypergraph):
                     D = self.get_concept(n)
                     self.D2QrD.setdefault(D, set()).add(n)
 
-        # compute the transitive closure
-        self.D_order = unfold(self.D_order)
+        # D_order keeps the direct parents only (its one consumer,
+        # traversalH.Rol_D_parents_all_not_in_Sig, propagates its flag along them)
 
         self.id2concept = {self.concepts2id[c]: c for c in self.concepts2id}
         return
