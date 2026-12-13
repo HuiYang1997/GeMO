@@ -75,7 +75,7 @@ public final class GemoPanel extends JPanel {
 
     private final JTextField pythonField = new JTextField(18);
     private final JTextField homeField = new JTextField(24);
-    private final JSpinner timeout = new JSpinner(new SpinnerNumberModel(600, 0, 1_000_000, 60));
+    private final JSpinner timeout = new JSpinner(new SpinnerNumberModel(600, 0, GemoSettings.MAX_TIMEOUT_SECONDS, 60));
     private final JCheckBox dmBox = new JCheckBox("deductive module (dm)", true);
     private final JCheckBox gmBox = new JCheckBox("unoptimised general module (gm)", false);
 
@@ -548,15 +548,14 @@ public final class GemoPanel extends JPanel {
                           + " Choose a new file.");
                 return;
             }
-            // the replacement confirmed is bound to the file seen now: a file created or changed
-            // meanwhile is not replaced (see SafeSave.write)
-            SafeSave.FileState confirmed = SafeSave.state(target);
-            if (confirmed != null && JOptionPane.showConfirmDialog(this, target + " exists. Replace it?",
-                    "GeMo", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
+            // a result is only ever written to a new file (see SafeSave)
+            if (SafeSave.exists(target)) {
+                message("Not saved: " + target + " exists. GeMo does not replace existing files:"
+                        + " choose a new file name (or remove the file first).");
                 return;
             }
             try {
-                SafeSave.write(target, content.getBytes(StandardCharsets.UTF_8), docs, confirmed);
+                SafeSave.write(target, content.getBytes(StandardCharsets.UTF_8));
             } catch (Exception e) {
                 message("Could not save: " + e.getMessage());
             }

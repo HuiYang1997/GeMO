@@ -3,13 +3,11 @@ package org.gemo.protege.core;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -22,16 +20,17 @@ import org.semanticweb.owlapi.model.OWLOntologyManager;
 
 /**
  * Saving a result ("Save as...") without destroying a source document or another program's
- * file: the local files of the ontologies (the active ontology, its imports, every ontology open
- * in Protégé; for a jar: document, the archive) are recorded with their file identities, and a
- * result is never written over one of them (the same file under any name: hard or symbolic links
- * included). A document that may be a local file whose path is not known (e.g. a file URL with a
- * host) makes every existing file refused. The file is written next to its destination and then
- * published: under a name that was free when the user chose it only if it is still free (a hard
- * link, which never replaces a file), over an existing file only if it is still the file whose
- * replacement the user confirmed (same identity, size and modification time), so that a failed
- * write leaves the destination as it was and a file created or changed meanwhile by another
- * program is not replaced.
+ * file: a result is only ever written to a new file. It is written to a private file next to its
+ * destination and published under the destination's name only if that name is still free: a hard
+ * link, which never replaces a file, or where no hard link can be made (e.g. FAT) a copy that
+ * creates the file only if the name is free (Files.copy without REPLACE_EXISTING). An existing
+ * file (also a symbolic link, a dangling one included) is never replaced: no replacement could be
+ * bound to the file whose replacement the user confirmed (another program may replace it, or
+ * change it keeping its size and time, until the very moment of the replacement). The local files
+ * of the ontologies (the active ontology, its imports, every ontology open in Protégé; for a jar:
+ * document, the archive) are recorded with their file identities, so that the user can be told
+ * which document a chosen file is (sourceDocument; the same file under any name: hard or symbolic
+ * links included).
  */
 public final class SafeSave {
 
@@ -53,33 +52,6 @@ public final class SafeSave {
         /** The path, or the IRI of a document whose path is not known. */
         public String describe() {
             return path != null ? path.toString() : iri + " (a document whose local file is not known)";
-        }
-    }
-
-    /** What the user confirmed to replace: an existing file (identity, size, modification time). */
-    public static final class FileState {
-        final Object key;
-        final long size;
-        final Object modified;
-
-        FileState(Object key, long size, Object modified) {
-            this.key = key;
-            this.size = size;
-            this.modified = modified;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (!(o instanceof FileState)) {
-                return false;
-            }
-            FileState s = (FileState) o;
-            return Objects.equals(key, s.key) && size == s.size && Objects.equals(modified, s.modified);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(key, size, modified);
         }
     }
 
@@ -224,7 +196,7 @@ public final class SafeSave {
      * target exists and a document's local file is not known, that document (it may be target).
      */
     public static Document sourceDocument(Path target, Collection<Document> documents) {
-        if (!Files.exists(target)) {
+        if (!exists(target)) {
             return null;
         }
         Object key = key(target);
@@ -246,70 +218,35 @@ public final class SafeSave {
         return null;
     }
 
-    /** The state of the file target (the name itself, a symbolic link is not followed), or null if there is none. */
-    public static FileState state(Path target) {
-        try {
-            BasicFileAttributes a = Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            return new FileState(a.fileKey(), a.size(), a.lastModifiedTime());
-        } catch (IOException | RuntimeException e) {
-            return null;
-        }
-    }
-
     /**
-     * Writes data to target: into a new file next to it, then published. confirmed: the state
-     * (see state) of the existing file whose replacement the user confirmed, or null if target
-     * did not exist then. IOException if target is one of the documents (checked again just
-     * before publishing), was created (confirmed null) or changed (else) meanwhile, or cannot be
-     * written.
+     * Writes data to the new file target: into a private file next to it, then published under
+     * its name only if that is still free (see the class). IOException if target exists (also a
+     * symbolic link, a dangling one included) or was created meanwhile, or cannot be written;
+     * nothing is left behind then.
      */
-    public static void write(Path target, byte[] data, Collection<Document> documents, FileState confirmed)
-            throws IOException {
+    public static void write(Path target, byte[] data) throws IOException {
+        if (exists(target)) {
+            throw new IOException(target + " exists; it is not overwritten (choose a new file)");
+        }
         Path dir = target.toAbsolutePath().getParent();
         Path tmp = Files.createTempFile(dir, ".gemo-save-", ".tmp");
         try {
             Files.write(tmp, data);
-            Document d = sourceDocument(target, documents);
-            if (d != null) {
-                throw new IOException(target + " is the source document " + d.describe() + "; it is not overwritten");
-            }
-            FileState now = state(target);
-            if (now == null) {
-                publishNew(tmp, target);
-            } else if (confirmed == null) {
+            try {
+                Files.createLink(target, tmp);
+            } catch (FileAlreadyExistsException e) {
                 throw new IOException(target + " was created by another program meanwhile; it is not overwritten");
-            } else if (!now.equals(confirmed)) {
-                throw new IOException(target + " was changed after its replacement was confirmed; it is not overwritten");
-            } else {
+            } catch (IOException | UnsupportedOperationException | SecurityException e) {
+                // no hard link here: a copy, which creates target only if the name is free
+                // (O_EXCL; on Windows CopyFileEx failing if it exists) and removes it if it fails
                 try {
-                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (AtomicMoveNotSupportedException e) {
-                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                    Files.copy(tmp, target);
+                } catch (FileAlreadyExistsException e2) {
+                    throw new IOException(target + " was created by another program meanwhile; it is not overwritten");
                 }
             }
         } finally {
             Files.deleteIfExists(tmp);
-        }
-    }
-
-    /**
-     * Publishes tmp under the free name target: a hard link, which never replaces a file; without
-     * hard links (e.g. FAT) a move without REPLACE_EXISTING (no file is replaced on Windows;
-     * elsewhere only one created at the very moment of the move could be).
-     */
-    private static void publishNew(Path tmp, Path target) throws IOException {
-        try {
-            Files.createLink(target, tmp);
-            return;
-        } catch (FileAlreadyExistsException e) {
-            throw new IOException(target + " was created by another program meanwhile; it is not overwritten");
-        } catch (IOException | UnsupportedOperationException | SecurityException e) {
-            // no hard links here
-        }
-        try {
-            Files.move(tmp, target);
-        } catch (FileAlreadyExistsException e) {
-            throw new IOException(target + " was created by another program meanwhile; it is not overwritten");
         }
     }
 

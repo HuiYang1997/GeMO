@@ -562,6 +562,15 @@ public class GeMoOracle {
                 for (OWLAnonymousIndividual b : theirs)
                     if (!bwd.containsKey(b)) targets.add(b);
                 if (!ok || free.size() != targets.size()) continue;
+                // condition (5) of lowerBound for this candidate itself, before its renamings are
+                // enumerated (and whether or not a best count exists yet): every renamed
+                // individual has the same context in ax as its image in cand, and the free ones
+                // the same multiset of contexts as the targets (a renaming of ax onto cand maps
+                // the free individuals exactly onto the targets, see there). A necessary
+                // condition: it only skips candidates that no renaming can match.
+                for (OWLAnonymousIndividual a : mine)
+                    if (fwd.containsKey(a) && !context(ax, a).equals(context(cand, fwd.get(a)))) ok = false;
+                if (!ok || !sameContexts(ax, mine, cand, theirs, new HashSet<>(free), new HashSet<>(targets))) continue;
                 mappings(i, cost, ax, ci, free, targets, 0);
                 if (best == 0 || aborted) return;
             }

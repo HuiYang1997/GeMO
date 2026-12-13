@@ -109,12 +109,18 @@ def run_group(cmd, timeout, **kw):
     except subprocess.TimeoutExpired:
         pass
 
+    cleanup = b""
     if not posix:
         try:   # (bounded, and the root is killed below also if taskkill cannot run)
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
+            code = subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=30).returncode
+        except (OSError, subprocess.SubprocessError) as e:
+            code = e
+        if code != 0:
+            # the descendants (JVMs) may still run: said in the result, not hidden
+            cleanup = f"\nrun_suite: taskkill failed ({code}): processes of the case may still run".encode()
+            print(f"run_suite: warning: could not stop the process tree of {p.pid} (taskkill: {code}); "
+                  "processes of the case may still run", file=sys.stderr, flush=True)
         try:
             p.kill()   # (if taskkill could not)
         except OSError:
@@ -136,7 +142,7 @@ def run_group(cmd, timeout, **kw):
         out, err = p.communicate(timeout=10)
     except subprocess.TimeoutExpired:
         out, err = b"", b""
-    return None, out, err
+    return None, out, err + cleanup
 
 
 def work_dir(name):
@@ -170,7 +176,7 @@ def run_case(owl, args, classes):
         cmd += ["--general-module", gm_plain]
     code, out, err = run_group(cmd, args.timeout + 300, **gemo_process())
     if code is None:
-        return {"case": name, "status": "hard-timeout", "work": work}
+        return {"case": name, "status": "hard-timeout", "work": work, "stderr": err.decode("utf-8", "replace")[-600:]}
     err = err.decode("utf-8", "replace")[-600:]
     rec = {"case": name, "exit": code, "gemo": args.gemo_path}
     if os.path.exists(summ):
@@ -281,6 +287,8 @@ def main():
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--out")
     args = ap.parse_args()
+    if not 0 <= args.timeout <= 1000000:   # (gemo.api.MAX_TIMEOUT; 0: no limit)
+        ap.error("--timeout must be from 0 to 1000000 seconds")
 
     case_dir = generated_dir = None
     if args.cases:

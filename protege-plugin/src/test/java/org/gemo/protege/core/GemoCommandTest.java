@@ -139,4 +139,14 @@ class GemoCommandTest {
         List<String> cmd = GemoCommand.build(s, w.resolve("via/../o.owl"), Paths.get("s.txt"), Paths.get("out"));
         assertTrue(cmd.contains(dir.resolve("x/o.owl").toRealPath().toString()), cmd.toString());
     }
+
+    /** Round 7 (io#24): the settings accept only time limits that GeMo accepts. */
+    @Test
+    void timeLimitAboveTheLargestIsRefused() {
+        GemoSettings s = new GemoSettings();
+        s.timeoutSeconds = GemoSettings.MAX_TIMEOUT_SECONDS;
+        s.validate();
+        s.timeoutSeconds = GemoSettings.MAX_TIMEOUT_SECONDS + 1;
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, s::validate);
+    }
 }

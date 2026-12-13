@@ -54,15 +54,14 @@ Restart Protégé after copying the jar.
    The signature may be empty: the module then preserves only the inconsistency of the ontology
    (`owl:Thing SubClassOf owl:Nothing`), if it is inconsistent.
 4. Click **Compute general module**. The *Log* tab shows GeMo's output, and **Cancel** stops the run. When the run
-   ends, the *gm\**, *dm* and *gm* tabs show the results. **Save as...** never writes a result over the
-   document of an open ontology or of an import of the input (the same file under any name, hard and
-   symbolic links included; for an import from a `jar:` URL, its archive), and asks before it replaces
-   another existing file. If a document may be a local file whose path cannot be determined (e.g. a
-   `file:` URL with a host name), no existing file is replaced. The result is published only if the
-   destination is still as it was when you chose it: a file created there in the meantime, or changed
-   after you confirmed replacing it, is left alone (an error is shown). On a file system without hard
-   links (e.g. FAT) a file created at the very moment of saving to a new name could still be replaced
-   (not on Windows).
+   ends, the *gm\**, *dm* and *gm* tabs show the results. **Save as...** writes a result only to a new file:
+   it never replaces an existing file (choose a new name, or remove the file first), because a
+   replacement could not be bound to the file you confirmed (another program could replace or
+   change it until the very moment of the replacement). The result is written next to the new file
+   and published under its name only if that is still free (a file created there in the meantime is
+   left alone, and an error is shown). A chosen file that is the document of an open ontology or of
+   an import of the input (the same file under any name, hard and symbolic links included; for an
+   import from a `jar:` URL, its archive) is named in the message.
 
 The plugin sends GeMo the logical axioms of the imports closure exactly as they are, with their
 annotations, so the axioms of dm are axioms of the active ontology (or its imports), annotations

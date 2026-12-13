@@ -304,6 +304,10 @@ def test_error_summary_does_not_replace_a_result_written_before_the_error(tmp_pa
     # io-api-plugin#6: the identities of the results written before a failing one were lost,
     # so the error summary could be written over one of them (here a hard link to it)
     good, bad, report = tmp_path / "good.owl", tmp_path / "bad.owl", tmp_path / "report.json"
+    # (existing destinations, written in place in order: since round 7 new files are published
+    # only once every result is written)
+    good.write_text("old")
+    bad.write_text("old")
     real = gemo_cli._write_all
 
     def failing(fd, data, regular, deadline):
@@ -317,7 +321,7 @@ def test_error_summary_does_not_replace_a_result_written_before_the_error(tmp_pa
     with pytest.raises(OSError):
         gemo_cli._publish([("output", str(good), "first"), ("--general-module", str(bad), "second")],
                           set(), [], False, None, written)
-    assert good.read_text() == "first" and not bad.exists()
+    assert good.read_text() == "first"
     assert not gemo_cli._write_summary(str(report), {"status": "error"}, set(), [], False, None, written)
     assert good.read_text() == "first"
 

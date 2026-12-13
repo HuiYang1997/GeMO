@@ -143,10 +143,12 @@ def read_documents(workspace, root_path=None):
     incomplete, and so is a list with a file read whose identity is not known (GemoTools takes
     it from the unix file attributes: none on Windows, or no file was there when the OWL API
     read the document), as a moved document could not be recognised; except the root document
-    root_path (the ontology file, resolved): its identity was taken before it was read (see
-    compute_general_module), and if it was replaced before GemoTools read it, the file read is
-    at its path. So on Windows a run whose ontology imports local files never counts its list
-    as complete (an existing file is then not overwritten, see the command line)."""
+    root_path (the ontology file, resolved): its identity was taken before it was read, and
+    compute_general_module checks, once the snapshot is read, that the file at its path still
+    has that identity (so the file read, if it was replaced before GemoTools read it, would have
+    been found at its path); pass root_path only with that check. So on Windows a run whose
+    ontology imports local files never counts its list as complete (an existing file is then not
+    overwritten, see the command line)."""
     documents, identities, root, complete, records, end = [], set(), None, True, 0, None
     try:
         with open(os.path.join(snapshot_dir(workspace), "documents.txt"), encoding="utf-8") as f:
@@ -185,6 +187,15 @@ def _same_path(path, root_path):
     if root_path is None:
         return False
     return os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(root_path))
+
+
+def _identity_now(path):
+    """(st_dev, st_ino) of the file at path now, or None."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
 
 
 def _file_id(dev, ino):
@@ -252,6 +263,8 @@ def check_timeout(timeout):
         return None
     try:
         value = float(timeout)
+    except OverflowError:   # an int too large for a float
+        value = math.inf
     except (TypeError, ValueError):
         raise ValueError(f"timeout must be a number of seconds, not {timeout!r}") from None
     if not math.isfinite(value) or not 0 <= value <= MAX_TIMEOUT:
@@ -319,11 +332,17 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         # the signature is read once, into the run directory, and only that copy is used
         signature_copy = _capture(signature_path, signature_id, run_dir, "input.sig")
         snapshot = take_snapshot(ontology_path, signature_copy, run_dir, timeout=remaining(deadline))
+        # GemoTools could not take the identity of the file it read (Windows): it read the file
+        # at the path; if that is not the file identified before, it may have read another one
+        # (which, moved elsewhere afterwards, would not be protected: the list is not complete)
+        replaced = snapshot.root is None and _identity_now(ontology_path) != ontology_id
         result.input_documents = sorted(set(snapshot.documents) | {ontology_path})
-        result.input_documents_complete = snapshot.documents_complete
+        result.input_documents_complete = snapshot.documents_complete and not replaced
         result.input_identities = sorted(set(result.input_identities) | snapshot.identities)
         if snapshot.root is not None and snapshot.root != ontology_id:
             raise RuntimeError(f"the ontology file {ontology_path} was replaced before it was read")
+        if replaced:
+            raise RuntimeError(f"the ontology file {ontology_path} was replaced while it was read")
         clauses = os.path.join(run_dir, "clauses.txt")
         normalise(snapshot.path, clauses, timeout=remaining(deadline))
 
@@ -370,7 +389,9 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
                 ChildProcesses.set_current(previous)
                 if run_dir and not result.input_documents:
                     # stopped before the snapshot was read: the documents, if the snapshot got that far
-                    documents, complete, identities, _ = read_documents(run_dir, ontology_path)
+                    # (without the exception for an unidentified root document: the file
+                    # at its path was not checked after it was read, see above)
+                    documents, complete, identities, _ = read_documents(run_dir)
                     if documents:
                         result.input_documents = sorted(set(documents) | {ontology_path})
                         result.input_documents_complete = complete

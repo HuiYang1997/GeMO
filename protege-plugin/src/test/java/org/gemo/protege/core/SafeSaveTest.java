@@ -47,7 +47,7 @@ class SafeSaveTest {
         for (Path target : new Path[] {root, child, link, symlink, dir.resolve(".").resolve("root.owl")}) {
             assertNotNull(SafeSave.sourceDocument(target, docs), target.toString());
             assertThrows(IOException.class,
-                    () -> SafeSave.write(target, "x".getBytes(StandardCharsets.UTF_8), docs, SafeSave.state(target)));
+                    () -> SafeSave.write(target, "x".getBytes(StandardCharsets.UTF_8)));
         }
         // moved away after the job: still recognised by its identity
         Path moved = dir.resolve("moved.owl");
@@ -56,13 +56,11 @@ class SafeSaveTest {
         assertEquals(rootText, read(root));
         assertEquals(childText, read(moved));
 
-        // another file is written (replaced as a whole)
+        // a new file is written
         Path other = dir.resolve("gmStar.owl");
         assertNull(SafeSave.sourceDocument(other, docs));
-        SafeSave.write(other, "result".getBytes(StandardCharsets.UTF_8), docs, null);
+        SafeSave.write(other, "result".getBytes(StandardCharsets.UTF_8));
         assertEquals("result", read(other));
-        SafeSave.write(other, "again".getBytes(StandardCharsets.UTF_8), docs, SafeSave.state(other));
-        assertEquals("again", read(other));
         try (java.util.stream.Stream<Path> s = Files.list(dir)) {
             assertEquals(0, s.filter(p -> p.getFileName().toString().startsWith(".gemo-save-")).count());
         }
@@ -86,7 +84,7 @@ class SafeSaveTest {
         List<SafeSave.Document> docs = SafeSave.documents(man, ont.getImportsClosure());
         assertNotNull(SafeSave.sourceDocument(jar, docs));
         assertThrows(IOException.class,
-                () -> SafeSave.write(jar, "x".getBytes(StandardCharsets.UTF_8), docs, SafeSave.state(jar)));
+                () -> SafeSave.write(jar, "x".getBytes(StandardCharsets.UTF_8)));
         assertTrue(java.util.Arrays.equals(archive, Files.readAllBytes(jar)));
     }
 
@@ -101,33 +99,34 @@ class SafeSaveTest {
         Files.write(existing, "keep".getBytes(StandardCharsets.UTF_8));
         assertNotNull(SafeSave.sourceDocument(existing, docs));
         assertThrows(IOException.class,
-                () -> SafeSave.write(existing, "x".getBytes(StandardCharsets.UTF_8), docs, SafeSave.state(existing)));
+                () -> SafeSave.write(existing, "x".getBytes(StandardCharsets.UTF_8)));
         assertEquals("keep", read(existing));
         Path fresh = dir.resolve("fresh.owl");
-        SafeSave.write(fresh, "new".getBytes(StandardCharsets.UTF_8), docs, null);
+        SafeSave.write(fresh, "new".getBytes(StandardCharsets.UTF_8));
         assertEquals("new", read(fresh));
     }
 
-    /** Round 6 (io#5): a file created or changed after the overwrite check is not replaced. */
+    /**
+     * Round 7 (io#5, io#6, io#19): an existing file is never replaced (a replacement could not be
+     * bound to the file confirmed: another program could replace or change it until the moment
+     * of the replacement), a dangling symbolic link included.
+     */
     @Test
-    void fileCreatedOrChangedAfterTheCheckIsNotReplaced(@TempDir Path dir) throws Exception {
-        List<SafeSave.Document> none = java.util.Collections.emptyList();
+    void existingFilesAreNeverReplaced(@TempDir Path dir) throws Exception {
         Path target = dir.resolve("results.owl");
-        SafeSave.FileState confirmed = SafeSave.state(target);   // absent when the user chose it
-        assertNull(confirmed);
-        Files.write(target, "other program".getBytes(StandardCharsets.UTF_8));   // created meanwhile
-        assertThrows(IOException.class,
-                () -> SafeSave.write(target, "x".getBytes(StandardCharsets.UTF_8), none, confirmed));
+        Files.write(target, "other program".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IOException.class, () -> SafeSave.write(target, "x".getBytes(StandardCharsets.UTF_8)));
         assertEquals("other program", read(target));
-
-        SafeSave.FileState seen = SafeSave.state(target);   // the user confirms replacing this file
-        Files.write(target, "changed by another program".getBytes(StandardCharsets.UTF_8));
-        assertThrows(IOException.class,
-                () -> SafeSave.write(target, "x".getBytes(StandardCharsets.UTF_8), none, seen));
-        assertEquals("changed by another program", read(target));
-
-        SafeSave.write(target, "result".getBytes(StandardCharsets.UTF_8), none, SafeSave.state(target));
-        assertEquals("result", read(target));
+        Path link = dir.resolve("link.owl");
+        Files.createSymbolicLink(link, dir.resolve("missing.owl"));
+        assertTrue(SafeSave.exists(link));
+        assertNotNull(SafeSave.sourceDocument(link, java.util.Collections.singletonList(
+                new SafeSave.Document(null, "file://server/share/o.owl", null))));
+        assertThrows(IOException.class, () -> SafeSave.write(link, "x".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(Files.isSymbolicLink(link) && !Files.exists(dir.resolve("missing.owl")));
+        Path fresh = dir.resolve("fresh.owl");
+        SafeSave.write(fresh, "result".getBytes(StandardCharsets.UTF_8));
+        assertEquals("result", read(fresh));
         try (java.util.stream.Stream<Path> s = Files.list(dir)) {
             assertEquals(0, s.filter(p -> p.getFileName().toString().startsWith(".gemo-save-")).count());
         }

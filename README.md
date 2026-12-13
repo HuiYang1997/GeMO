@@ -96,22 +96,31 @@ if it is an imported document, without writing to it). While a regular file is t
 error, the diagnostics are held back (from the start, also those of a usage error) until the
 documents of the input are known; if the run ends before they are all known (usage error,
 missing file, a time-out before the input was read, a signal, an error), they are dropped,
-unless that file was empty when the run started (`2>log`): e.g. `2>>log` with a non-empty log
-then gets nothing (the exit code and the summary still tell what happened). An output that does
-not exist yet (for a dangling symbolic link: the file it names) is written to a private
-temporary file next to it (`.gemo-*.tmp`) and published under its name only once it is complete,
-and only if that name is still free (a hard link, which never replaces a file; on a file system
-without hard links, e.g. FAT, a rename, which outside Windows could replace a file created at
-that very moment): a failed or timed-out run leaves no new result file behind and never removes
-or replaces a file it did not create (an existing destination is written in place, and may be
-left truncated). Nothing is written once the time limit is reached; a summary (e.g. of the
-time-out) gets a few more seconds. A summary that cannot be written makes the exit code 1.
-**Windows**: Java cannot read file identities there, so an imported document (other than the
-ontology file itself, whose identity GeMo takes before it is read) cannot be recognised if it is
-moved: when the ontology imports local files, the documents of the input never count as all
-known, and no existing regular file is overwritten (write the results to new files). Input file names must be UTF-8 (and, outside a UTF-8 locale, ASCII): the Java tools
-must open exactly the file that GeMo checked, and the ontology file read is checked to be that
-file.
+unless that file is empty (it was when the run started and still is: `2>log`): e.g. `2>>log`
+with a non-empty log then gets nothing (the exit code and the summary still tell what happened).
+GeMo's log messages go only through these diagnostics (logging handlers of a program that calls
+`gemo.cli.main` are not used for them during the call). Diagnostics never delay the run: with a
+time limit, those that a pipe or terminal does not take in time (or beyond 4 MiB queued) are
+dropped. The results are written in three steps: every destination is opened and checked; an
+output that did not exist when the run started (for a dangling symbolic link: the file it names,
+whose directory must exist) is written to a private temporary file next to it (`.gemo-*.tmp`),
+an existing destination in place; only once all results are written, before the time limit, are
+the new files published, each only if its name is still free (a hard link, which never replaces
+a file; without hard links, e.g. FAT, the file is created only if the name is free and then
+written): a failed or timed-out run leaves no new result file behind and never removes or
+replaces a file it did not create (an existing destination is written in place, and may be left
+truncated); a new file that another program creates at an output's name during the run is never
+replaced (that output is an error; the outputs published before it stay). Nothing is written
+once the time limit is reached; a summary (e.g. of the time-out) gets a few more seconds. A
+summary that cannot be written makes the exit code 1.
+**Windows**: Java cannot read file identities there, so an imported document cannot be
+recognised if it is moved: when the ontology imports local files, the documents of the input
+never count as all known, and no existing regular file is overwritten (write the results to new
+files). The ontology file itself is identified by GeMo before it is read, and must still be that
+file (at its path) once it has been read, else the run fails. Pipes have no identity there: two
+of them are never taken for one destination. Input file names must be UTF-8 (and, outside a
+UTF-8 locale, ASCII): the Java tools must open exactly the file that GeMo checked, and the
+ontology file read is checked to be that file.
 
 **dm** consists of axioms of the imports closure exactly as the OWL API reads them, with their
 annotations (anonymous individuals shared between axioms stay shared), plus the declaration
