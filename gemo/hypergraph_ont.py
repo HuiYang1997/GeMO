@@ -4,7 +4,7 @@ import hashlib
 from halp.directed_hypergraph import DirectedHypergraph
 from queue import Queue
 from itertools import product
-from .tools import unfold, trans_back, log
+from .tools import unfold, log
 import os
 import re
 import subprocess
@@ -615,8 +615,11 @@ class Hypergraph_ont(DirectedHypergraph):
         # return result
 
     def render_concept(self, n, type):
-        # render one node of a hyperedge as a concept (lisp-like syntax, converted to OWL
-        # functional syntax by trans_back); type is 'idForm', 'originalForm' or 'gmStar'
+        """One node of a hyperedge as a concept in OWL functional syntax, as it is in the graph
+        (definers written as the names <D1>, ...): type 'idForm' (concept names and roles written
+        as their internal ids) or 'originalForm' (their IRIs). Written structurally: an IRI is
+        never re-read, so names containing spaces, parentheses or constructor words stay intact.
+        The 'gmStar' form (definers replaced by C_D) is written from expressions (edges2axiom)."""
         if n == 0:
             return 'owl:Thing'
         if n == -1:
@@ -625,58 +628,60 @@ class Hypergraph_ont(DirectedHypergraph):
             return f'<{n}>' if type == 'idForm' else f'<{self.id2concept[n]}>'
         if isinstance(n, frozenset):
             D, r = self.get_role_and_definer(n)
-            quantifier = 'some' if 'E' in n else 'all'
             role = r if type == 'idForm' else self.role_name(r)
-            filler = self.D2CD[D][0] if type == 'gmStar' else f'<{D}>'
-            return f"({quantifier} <{role}> {filler})"
+            quantifier = 'ObjectSomeValuesFrom' if 'E' in n else 'ObjectAllValuesFrom'
+            return f"{quantifier}(<{role}> <{D}>)"
         assert isinstance(n, str)
-        if type == 'gmStar' and n in self.D2CD and _INTERNAL_DEFINER.match(n):
-            return self.D2CD[n][0]
-        if n[0] in "(<" or n.startswith('owl:'):
-            # concept built by D-Prop / conD-Elim, already rendered
-            return n
-        return f"<{n}>"
+        if _INTERNAL_DEFINER.match(n):
+            return f"<{n}>"
+        # concept built by D-Prop / conD-Elim
+        return self.D2CD.exprs.ofn(self.node_expr(n))
 
     def edges2axiom(self, e_id, type):
-        # compute C in LHS
+        """The axiom (OWL functional syntax) of the hyperedge e_id. 'gmStar': definers replaced
+        by C_D, written from the expressions of output_key (so equal operands are written once
+        and getLength counts exactly what is written); 'idForm' / 'originalForm': the clause as
+        it is in the graph (render_concept)."""
+        if type == 'gmStar':
+            E = self.D2CD.exprs
+            lhs, rhs = self.output_key(e_id)
+            return f"SubClassOf({E.ofn(lhs)} {E.ofn(rhs)})"
         tail = set(self.get_hyperedge_tail(e_id))
         if len(tail) > 1:
             tail.discard(0)
         tail_list = sorted(self.render_concept(n, type) for n in tail)
         assert tail_list
-        if len(tail_list) == 1:
-            left_C = tail_list[0]
-        else:
-            left_C = f"(and {' '.join(tail_list)})"
+        left_C = tail_list[0] if len(tail_list) == 1 else f"ObjectIntersectionOf({' '.join(tail_list)})"
 
-        # compute C in RHS (\bot is neutral for disjunctions)
+        # \bot is neutral for disjunctions
         head = set(self.get_hyperedge_head(e_id))
         if len(head) > 1:
             head.discard(-1)
-        right_C_list_0, right_C_list_1, right_C_list_2 = [], [], []
-        for n in head:
-            rendered = self.render_concept(n, type)
-            if isinstance(n, frozenset):
-                (right_C_list_0 if 'E' in n else right_C_list_1).append(rendered)
-            else:
-                right_C_list_2.append(rendered)
-        right_C_list_0.sort(key=lambda x: x.replace("<", "").replace(">", ""))
-        right_C_list_1.sort(key=lambda x: x.replace("<", "").replace(">", ""))
-        right_C_list_2.sort(key=lambda x: x.replace("<", "").replace(">", ""))
-        right_C_list = right_C_list_2 + right_C_list_0 + right_C_list_1
-
+        rank = lambda n: (2 if 'A' in n else 1) if isinstance(n, frozenset) else 0
+        right_C_list = [c for _, c in sorted((rank(n), self.render_concept(n, type)) for n in head)]
         if len(right_C_list) == 0:
             right_C = "owl:Nothing"
         elif len(right_C_list) == 1:
             right_C = right_C_list[0]
         else:
-            right_C = f"(or {' '.join(right_C_list)})"
+            right_C = f"ObjectUnionOf({' '.join(right_C_list)})"
+        return f"SubClassOf({left_C} {right_C})"
 
-        return trans_back(f"(implies {left_C} {right_C})")
+    def concept_node(self, expr):
+        """Graph node (a head literal) for a concept built by D-Prop, given as an expression id
+        of self.D2CD.exprs: the token '$<id>' (owl:Thing for top). The expression stays a
+        hash-consed DAG; it is rendered only if it is written (edges2axiom), so a propagated
+        filler that is shared, or deleted by a later simplification, is never expanded into a
+        string. Equal expressions give equal tokens. The table is shared by all copies of the
+        graph of a run (LazyCD.__deepcopy__)."""
+        if expr == self.D2CD.exprs.TOP:
+            return 'owl:Thing'
+        return f"${expr}"
 
     def node_expr(self, n):
         # the concept of a node of a hyperedge, as written in 'gmStar' form (definers replaced
-        # by C_D), as an id of self.D2CD.exprs
+        # by C_D), as an id of self.D2CD.exprs; a concept built by D-Prop is a token
+        # (concept_node), one built by conD-Elim a string in the lisp-like syntax
         E = self.D2CD.exprs
         if n == 0:
             return E.TOP
@@ -689,7 +694,10 @@ class Hypergraph_ont(DirectedHypergraph):
             return E.quant('some' if 'E' in n else 'all', self.role_name(r), self.D2CD.expr[D])
         if n in self.D2CD.expr and _INTERNAL_DEFINER.match(n):
             return self.D2CD.expr[n]
+        if n[0] == '$':
+            return int(n[1:])   # concept_node
         if n[0] in "(<" or n.startswith('owl:'):
+            # a concept written in the lisp-like syntax (conD-Elim)
             return E.parse(n)
         return E.name(f"<{n}>")
 
@@ -853,9 +861,9 @@ class Hypergraph_ont(DirectedHypergraph):
         # compute length of head
         for n in self.get_hyperedge_head(e_id):
             if isinstance(n, str):
-                # concept rendered by conD-Elim / D-Prop, not a definer
+                # concept built by conD-Elim / D-Prop, not a definer
                 assert n[0] != 'D'
-                len_e += rendered_length(n)
+                len_e += self.D2CD.exprs.length[self.node_expr(n)]
             elif isinstance(n, frozenset):
                 len_e += 1
                 definer, _ = self.get_role_and_definer(n)
@@ -875,7 +883,7 @@ class Hypergraph_ont(DirectedHypergraph):
                     assert self._cd_length(n) >= 1
                     len_e += self._cd_length(n)
                 else:
-                    len_e += rendered_length(n)
+                    len_e += self.D2CD.exprs.length[self.node_expr(n)]
             else:
                 # n is Qr.D_next
                 D, _ = self.get_role_and_definer(n)
@@ -908,15 +916,17 @@ class Hypergraph_ont(DirectedHypergraph):
         return len_dm, sumLenEdge, max_length
 
     def getLength(self, edges=None):
-        # number of axioms, their total length and the maximal length of an axiom of the
-        # ontology written by hypergraph2ont(..., 'gmStar') for the edges (default: all)
-        edges = self.output_edges(edges or None)
-
+        """Number of axioms, their total length and the maximal length of an axiom of the
+        ontology written by hypergraph2ont(..., 'gmStar') for the edges (default: all; an empty
+        collection is empty). The length of an axiom is computed from the same expressions it
+        is written from (output_key)."""
+        edges = self.output_edges(edges)
+        E = self.D2CD.exprs
         sumLenEdge = 0
         max_length = 0
         for e_id in edges:
-            len_e_id = self.getedgelength(e_id)
-            # log("length:", len_e_id, self.get_hyperedge_attributes(e_id))
+            lhs, rhs = self.output_key(e_id)
+            len_e_id = E.length[lhs] + E.length[rhs]
             if len_e_id > max_length:
                 max_length = len_e_id
             sumLenEdge += len_e_id
@@ -924,27 +934,18 @@ class Hypergraph_ont(DirectedHypergraph):
         return len(edges), sumLenEdge, max_length
 
 
-_IRI = re.compile(r"<[^>]*>")
-_CONSTANT = re.compile(r"(?<![\w:])owl:(?:Thing|Nothing)(?![\w:])")
-
-
-def rendered_length(text):
-    """Length (paper, Section 2) of a concept in the lisp-like syntax of render_concept: every
-    concept or role name (written <IRI>) counts 1, and every occurrence of owl:Thing or
-    owl:Nothing outside an IRI counts 1; connectives and negation count 0."""
-    names = len(_IRI.findall(text))
-    return names + len(_CONSTANT.findall(_IRI.sub(" ", text)))
-
-
 class ExprTable:
-    """Hash-consed concept expressions in the lisp-like syntax of render_concept: a DAG in which
-    equal subexpressions are stored once, identified by an int id. Nodes: ('top',), ('bot',),
-    ('name', '<IRI>'), ('not', c), ('some' | 'all', role IRI, c) and ('and' | 'or', frozenset of
-    ids). Conjunctions and disjunctions are flattened, owl:Thing / owl:Nothing are dropped from
-    them or absorb them, and duplicates are removed, so that equal ids mean equal expressions up
-    to the order of operands (and to these simplifications). The length (paper, Section 2) of a
-    node is computed when it is created; its string only when it is rendered (text). Children
-    are created before their parents, so nothing here recurses on the depth of an expression."""
+    """Hash-consed concept expressions: a DAG in which equal subexpressions are stored once,
+    identified by an int id. Nodes: ('top',), ('bot',), ('name', '<IRI>'), ('not', c),
+    ('some' | 'all', role IRI, c) and ('and' | 'or', frozenset of ids). Conjunctions and
+    disjunctions are flattened, owl:Thing / owl:Nothing are dropped from them or absorb them,
+    duplicates are removed, and restrictions on one role are merged (A r.C n A r.D = A r.(C n D),
+    E r.C u E r.D = E r.(C u D)), so that equal ids mean equal expressions up to the order of
+    operands (and to these equivalences). The length (paper, Section 2) of a node is computed
+    when it is created; its string only when it is rendered: ofn (OWL functional syntax, the
+    output) or text (the internal lisp-like syntax, also read by parse). Names are rendered
+    as they are stored, never re-read. Children are created before their parents; rendering and
+    parsing are iterative, merging recurses at most MERGE_DEPTH levels."""
 
     def __init__(self):
         self.ids = {}
@@ -954,6 +955,7 @@ class ExprTable:
         # rendering: ids depend on creation order, which depends on set iteration order
         self.digest = []
         self._text = {}
+        self._ofn = {}
         self._parsed = {}
         self.TOP = self._intern(('top',))
         self.BOT = self._intern(('bot',))
@@ -990,7 +992,11 @@ class ExprTable:
         # q: 'some' / 'all', role: IRI without brackets
         return self._intern((q, role, c))
 
-    def _junction(self, kind, cs):
+    # nesting depth up to which same-role restrictions are merged (_junction); deeper ones are
+    # kept apart, which is equivalent too (bounds the recursion)
+    MERGE_DEPTH = 200
+
+    def _junction(self, kind, cs, depth=0):
         unit, zero = (self.TOP, self.BOT) if kind == 'and' else (self.BOT, self.TOP)
         items = set()
         for c in cs:
@@ -1001,6 +1007,26 @@ class ExprTable:
                 return zero
             elif c != unit:
                 items.add(c)
+        # exact ALC identities: A r.C n A r.D = A r.(C n D) and E r.C u E r.D = E r.(C u D);
+        # the restrictions on one role are merged into one, whose filler is built (and merged)
+        # the same way. Operands are already merged, so only the restrictions of different
+        # operands can share a role.
+        q = 'all' if kind == 'and' else 'some'
+        if depth < self.MERGE_DEPTH and len(items) > 1:
+            groups = {}
+            for c in items:
+                node = self.nodes[c]
+                if node[0] == q:
+                    groups.setdefault(node[1], []).append(c)
+            for role, group in groups.items():
+                if len(group) > 1:
+                    items.difference_update(group)
+                    filler = self._junction(kind, [self.nodes[c][2] for c in group], depth + 1)
+                    merged = self.quant(q, role, filler)
+                    if merged == zero:
+                        return zero
+                    if merged != unit:
+                        items.add(merged)
         if not items:
             return unit
         if len(items) == 1:
@@ -1016,13 +1042,22 @@ class ExprTable:
 
     def is_tautology(self, lhs, rhs):
         """True if lhs SubClassOf rhs is valid for a simple syntactic reason: lhs is bottom, rhs
-        is top, a conjunct of lhs is a disjunct of rhs, or lhs (rhs) contains a concept and its
-        complement as conjuncts (disjuncts)."""
-        if lhs == self.BOT or rhs == self.TOP:
+        is top, lhs = rhs, a conjunct of lhs is a disjunct of rhs, a conjunct of lhs is a
+        disjunction of disjuncts of rhs, a disjunct of rhs is a conjunction of conjuncts of lhs,
+        or lhs (rhs) contains a concept and its complement as conjuncts (disjuncts)."""
+        if lhs == self.BOT or rhs == self.TOP or lhs == rhs:
             return True
         conjuncts, disjuncts = self.operands(lhs, 'and'), self.operands(rhs, 'or')
         if conjuncts & disjuncts:
             return True
+        for c in conjuncts:
+            node = self.nodes[c]
+            if node[0] == 'or' and node[1] <= disjuncts:
+                return True
+        for d in disjuncts:
+            node = self.nodes[d]
+            if node[0] == 'and' and node[1] <= conjuncts:
+                return True
         for ops in (conjuncts, disjuncts):
             for c in ops:
                 node = self.nodes[c]
@@ -1121,6 +1156,49 @@ class ExprTable:
             self._text[j] = t
             self._parsed.setdefault(t, j)
         return self._text[i]
+
+    _OFN = {'not': 'ObjectComplementOf', 'some': 'ObjectSomeValuesFrom', 'all': 'ObjectAllValuesFrom',
+            'and': 'ObjectIntersectionOf', 'or': 'ObjectUnionOf'}
+    # operand order in the written output: names (and their complements), then existential,
+    # universal restrictions, then the rest
+    _OFN_RANK = {'top': 0, 'bot': 0, 'name': 0, 'not': 0, 'some': 1, 'all': 2, 'and': 3, 'or': 3}
+
+    def ofn(self, i):
+        """Node i in OWL functional syntax (operands in a fixed order: _OFN_RANK, then text),
+        rendered from the nodes: the IRI of a name is copied as it is, never re-read. Only the
+        nodes below i are rendered, each once (cached). Iterative."""
+        cache = self._ofn
+        t = cache.get(i)
+        if t is not None:
+            return t
+        stack = [i]
+        while stack:
+            j = stack[-1]
+            if j in cache:
+                stack.pop()
+                continue
+            node = self.nodes[j]
+            missing = [c for c in self._children(node) if c not in cache]
+            if missing:
+                stack.extend(missing)
+                continue
+            stack.pop()
+            kind = node[0]
+            if kind == 'top':
+                t = "owl:Thing"
+            elif kind == 'bot':
+                t = "owl:Nothing"
+            elif kind == 'name':
+                t = node[1]
+            elif kind == 'not':
+                t = f"ObjectComplementOf({cache[node[1]]})"
+            elif kind in ('some', 'all'):
+                t = f"{self._OFN[kind]}(<{node[1]}> {cache[node[2]]})"
+            else:
+                ops = sorted((self._OFN_RANK[self.nodes[c][0]], cache[c]) for c in node[1])
+                t = f"{self._OFN[kind]}({' '.join(o for _, o in ops)})"
+            cache[j] = t
+        return cache[i]
 
     def factor(self, clauses):
         """Id of an expression equivalent to the conjunction of the clauses (each an iterable

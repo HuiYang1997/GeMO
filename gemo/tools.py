@@ -7,13 +7,6 @@ def mkdir(path):
         os.makedirs(path)
 
 
-def trans_back(axioms):
-    return axioms.replace('(implies ', 'SubClassOf(').replace('(equivalent ', 'EquivalentClasses(') \
-        .replace('(some ', 'ObjectSomeValuesFrom(').replace('(and ', 'ObjectIntersectionOf(') \
-        .replace('(all ', 'ObjectAllValuesFrom(').replace('(or ', "ObjectUnionOf(") \
-        .replace("(not ", "ObjectComplementOf(")
-
-
 def unfold(dic, type=None, out=None):
     """Transitive closure of the relation dic (key -> iterable of successors): result[k] = all
     nodes reachable from k (type: without the direct successors' own entry, i.e. only nodes
