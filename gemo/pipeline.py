@@ -32,6 +32,7 @@ class traversalH(resolution):
         # trace the deductive module back to the clauses of cl(O) in main() (if False, main()
         # returns an empty "deductive_module_clauses")
         self.trace_deductive_module = True
+        self._excluded_definers = {}
 
     def compute_Sr(self, edgesInStarModule, rolesInStarModule):
         # add original axioms as answer literals
@@ -47,14 +48,11 @@ class traversalH(resolution):
         log("Computing S^r...")
         for r in sorted(rolesInStarModule):
             try:
+                # pre[r] records its inferences in self.horn_encoding itself (no copies)
                 self.extract_Dr(r, self.horn_encoding, edgesInStarModule)
             except FunctionTimedOut:
                 # todo: timeout
                 return False
-
-                # renew the horn encoding set
-            self.horn_encoding.answer_literals = copy.deepcopy(self.sub_H.horn_coding.answer_literals)
-            self.horn_encoding.clauses = copy.deepcopy(self.sub_H.horn_coding.clauses)
 
         for e_id in edgesInStarModule:
             assert e_id in self.horn_encoding.answer_literals
@@ -64,6 +62,8 @@ class traversalH(resolution):
         return True
 
     def clear(self):
+        # Rol_D_parents_all_not_in_Sig, for the current signature
+        self._excluded_definers = {}
         self.too_many_edges = False
         self.r2non_sig_r = {}
 
@@ -105,16 +105,30 @@ class traversalH(resolution):
 
     def Rol_D_parents_all_not_in_Sig(self, D):
         # return True if (i) D is a definer;
-        #             and (ii) there exists D1 such that D \prec D1, Rol(D1) all not in Signature.
-        # False Otherwise
-        if isinstance(D, str) and D[0] == 'D':
-            if self.Rol_D_all_not_in_Sig(D):
-                return True
-            else:
-                for D_pre in self.D_order.get(D, []):
-                    if self.Rol_D_all_not_in_Sig(D_pre):
-                        return True
-        return False
+        #             and (ii) D or a definer D1 with D \prec D1 (an ancestor) has Rol(D1) all
+        #                  not in the signature.
+        # False Otherwise.
+        # The flag is propagated from the parents (D_order: direct parents) and memoised per
+        # signature (reset by clear()), instead of materialising the ancestor relation.
+        if not (isinstance(D, str) and D[:1] == 'D'):
+            return False
+        memo = self._excluded_definers
+        if D in memo:
+            return memo[D]
+        # iterative post-order over the (acyclic) parent relation
+        stack = [D]
+        while stack:
+            d = stack[-1]
+            if d in memo:
+                stack.pop()
+                continue
+            pending = [p for p in self.D_order.get(d, ()) if p not in memo]
+            if pending and not self.Rol_D_all_not_in_Sig(d):
+                stack.extend(pending)
+                continue
+            stack.pop()
+            memo[d] = self.Rol_D_all_not_in_Sig(d) or any(memo[p] for p in self.D_order.get(d, ()))
+        return memo[D]
 
     def renew_subH(self, Pe):
         self.sub_H = subH(self.horn_encoding)
@@ -309,7 +323,15 @@ class traversalH(resolution):
             if not any(self.Rol_D_parents_all_not_in_Sig(n) for n in self.get_hyperedge_tail(e_id)):
                 self.cl_sigma_role_literals.update(n for n in self.get_hyperedge_head(e_id)
                                                    if isinstance(n, frozenset))
-        rolesInStarModule = {self.get_role(n) for n in self.cl_sigma_role_literals}
+        # Only roles with an existential literal E r.D in cl_Sigma(O): both forms of the r-Rule
+        # (Fig. 2) need an existential premise, and role elimination never creates a role
+        # literal (conclusions consist of literals of their premises), so the conflicts of a
+        # role with universal literals only would never be used. They are not needed elsewhere
+        # either: their definers have their only literal under r (split_shared_definers), the
+        # clauses with r are deleted by step_r_Res, and the conflicts then refer to no
+        # definer and are deleted (delete_unreferenced_definers); conD-Elim (Op1) uses roles
+        # of the signature only. (Inside pre[r] every role is saturated, unchanged.)
+        rolesInStarModule = {self.get_role(n) for n in self.cl_sigma_role_literals if 'E' in n}
         rolesInStarModule -= set(self.signature_r)
 
         flag_Sr = self.compute_Sr(available_edges_star, rolesInStarModule)
@@ -324,6 +346,15 @@ class traversalH(resolution):
         if edges_after_r_res is False:
             raise GeMoTimeout("time out in computing the role elimination step")
         l_after_r_res = len(edges_after_r_res)
+
+        # delete subsumed clauses and the clauses of definers no longer referred to (role
+        # elimination deleted their literals) before the concept names are eliminated: the
+        # A-Rule would otherwise resolve over clauses that are deleted afterwards anyway, which
+        # can be exponential (e.g. A <= bot with A <= E r.Z_i, A <= E s.Z_i, Z_1 n ... n Z_n <=
+        # bot). Both deletions keep the clause set Sigma-inseparable (subsumption: equivalent;
+        # a definer occurring only negatively can be interpreted as empty), and they would be
+        # applied after the concept elimination anyway (forget_new, below)
+        self.simplify()
 
         # doing A-Res step
         flag_success = self.step_A_Res()
