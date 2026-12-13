@@ -1,6 +1,7 @@
 # from halp.directed_hypergraph import DirectedHypergraph
 import copy
 import heapq
+import itertools
 import time
 from collections import deque
 
@@ -46,7 +47,10 @@ class subH(Hypergraph_ont):
         self.type = type
         self.derived_clauses = set([])
         # role-isolation sub-hypergraphs pre[r] only: definer -> set of (Q, role) of its role
-        # literals Q role.D in cl(O) (see unusable_definers); None = no pruning
+        # literals Q role.D in cl(O) (see unusable_definers); None = no pruning. Here and below,
+        # cl(O) stands for the clauses the graph is built from (the star module after
+        # subsumption_minimal, see resolution.definer_metadata): they contain the clauses of the
+        # graph, which is all the arguments below need
         self.definer_literals = None
         # pre[r] graphs only (see useless_definers): the role r of the graph, and definer ->
         # the definers of the tail of the clauses of cl(O) with its literal Q s.D (its parents)
@@ -227,8 +231,8 @@ class subH(Hypergraph_ont):
         pattern (a), (b) of role_rule_premise_patterns that T could have under s (judged from
         the literals of cl(O), a superset of those of the graph), Par(T) (resp. Par(T) |
         parents(X)) is unusable (_unusable_set) or itself useless (audit round 5: the same test
-        one ancestor level up, recursively, within USELESS_DEPTH / USELESS_WORK; a cut test
-        counts as not useless), so every such conclusion is pruned by unusable_definers. Both
+        one ancestor level up, recursively, within USELESS_WORK; a cut test counts as not
+        useless), so every such conclusion is pruned by unusable_definers. Both
         conditions hold for every superset of T (a pattern of a superset contains a pattern of
         T: (a) with E s.D_i, D_i in T, is (a) for T; with D_i not in T it is (b) for T with
         X = D_i; (b) stays (b); and supersets of unusable sets are unusable, of useless sets
@@ -250,34 +254,56 @@ class subH(Hypergraph_ont):
             return False
         return self._useless(frozenset(definers), 0)[0]
 
-    # bounds of the recursive test of useless_definers on parent sets: nesting depth, and
-    # parent sets computed per graph (beyond them a set counts as not useless)
-    USELESS_DEPTH = 16
+    # bound of the test of useless_definers on parent sets: parent sets computed per graph
+    # (beyond it a set counts as not useless). There is no bound on the nesting depth (audit
+    # round 6: a bound of 16 levels gave up on a chain of 17 nested restrictions, and the
+    # concept elimination built 2^n useless conflicts): the test is iterative, and an
+    # exact result is cached per graph.
     USELESS_WORK = 20000
 
-    def _useless(self, T, depth):
-        # (useless_definers(T), exact): exact is False if the test was cut (depth, work, or a set
-        # already under test: pattern (b) adds the parents of an arbitrary X, so the parent
-        # sets need not climb); then the result is False, a conservative answer, not cached
-        res = self._useless_cache.get(T)
+    def _useless(self, T, depth=0):
+        """(useless_definers(T), exact): exact is False if the test was cut (work, or a set
+        already under test: pattern (b) adds the parents of an arbitrary X, so the parent sets
+        need not climb); then the result is False, a conservative answer, not cached. The test
+        is recursive (one level of parent sets per step) but runs on an explicit stack, so the
+        nesting depth is not limited by Python's recursion: _useless_steps yields the parent
+        sets whose test it needs."""
+        cache = self._useless_cache
+        res = cache.get(T)
         if res is not None:
             return res, True
-        active = self.__dict__.setdefault('_useless_active', set())
-        if depth:
+        active = {T}
+        stack = [(T, self._useless_steps(T))]
+        answer = None
+        while stack:
+            S, steps = stack[-1]
+            try:
+                bound = steps.send(answer)
+            except StopIteration as stop:
+                res, exact = stop.value
+                stack.pop()
+                active.discard(S)
+                if exact or res:
+                    cache[S] = res
+                answer = (res, exact)
+                continue
+            res = cache.get(bound)
+            if res is not None:
+                answer = (res, True)
+                continue
             budget = self.__dict__.setdefault('_useless_work', self.USELESS_WORK)
-            if depth >= self.USELESS_DEPTH or budget <= 0 or T in active:
-                return False, False
+            if budget <= 0 or bound in active:
+                answer = (False, False)
+                continue
             self._useless_work = budget - 1
-        active.add(T)
-        try:
-            res, exact = self._compute_useless(T, depth)
-        finally:
-            active.discard(T)
-        if exact or res:
-            self._useless_cache[T] = res
-        return res, exact
+            active.add(bound)
+            stack.append((bound, self._useless_steps(bound)))
+            answer = None
+        return answer
 
-    def _compute_useless(self, T, depth=0):
+    def _useless_steps(self, T):
+        # generator: the test of useless_definers for T one level up; yields each parent set
+        # bound whose test it needs and receives (useless(bound), exact); returns (res, exact)
         lits = self.definer_literals
         r0 = self.iso_role
         if self.exportable_definers is not None:
@@ -286,37 +312,35 @@ class subH(Hypergraph_ont):
         elif all(any(r == r0 for _, r in lits.get(D, ())) for D in T):
             return False, True  # could be exported for r0
         par = frozenset().union(*(self.definer_parents.get(D, frozenset()) for D in T))
-        exact = [True]
-
-        def usable(bound):
-            # can a clause with the definers bound in its tail be consumed or exported? Not if
-            # bound is unusable, or useless itself (audit round 5: the test one ancestor level
-            # up, and so on, within the bounds of _useless)
-            if len(bound) > 1 and self._unusable_set(bound):
-                return False
-            if not bound:
-                return True
-            res, ex = self._useless(bound, depth + 1)
-            if not ex:
-                exact[0] = False
-            return not res
-
+        exact = True
         roles = None
         for D in T:
             rs = {r for _, r in lits.get(D, ())}
             roles = rs if roles is None else roles & rs
         for s in sorted(roles or ()):
             non_universal = [D for D in T if ('A', s) not in lits[D]]
+            bounds = ()
             if len(non_universal) <= 1:
                 # pattern (a): E s.D_i for the definer(s) of T allowed to be existential
                 cands = non_universal or list(T)
-                if any(('E', s) in lits[D] for D in cands) and usable(par):
-                    return False, exact[0]
+                if any(('E', s) in lits[D] for D in cands):
+                    bounds = (par,)
             if not non_universal:
                 # pattern (b): any E s.X with X not in T
-                for parents, Xs in self._exist_parents(s).items():
-                    if any(X not in T for X in Xs) and usable(par | parents):
-                        return False, exact[0]
+                bounds = itertools.chain(bounds, (par | parents for parents, Xs in self._exist_parents(s).items()
+                                                  if any(X not in T for X in Xs)))
+            for bound in bounds:
+                # can a clause with the definers bound in its tail be consumed or exported? Not
+                # if bound is unusable, or useless itself (audit round 5: the test one ancestor
+                # level up, and so on)
+                if len(bound) > 1 and self._unusable_set(bound):
+                    continue
+                if not bound:
+                    return False, exact
+                res, ex = yield bound
+                exact = exact and ex
+                if not res:
+                    return False, exact
         return True, True
 
     def _exist_parents(self, s):
@@ -370,7 +394,8 @@ class subH(Hypergraph_ont):
 
     # bound on the clauses with a role literal examined by doomed for its common literals
     DOOMED_STAR_LIMIT = 256
-    # bound on the subsumption tests of the deeper look-ahead of doomed (alternatives, pairs)
+    # subsumption tests of the deeper look-ahead of doomed beyond its first pass over the
+    # alternatives and its first pair of positions (see doomed)
     DOOMED_TEST_LIMIT = 128
 
     def doomed(self, tail, head, deep=False):
@@ -400,9 +425,14 @@ class subH(Hypergraph_ont):
         constraint not E r.Y u not A r.Z u not A r.X_1 u ... u not A r.X_n of a conflict, with
         U_j -> E r.Y, V_k -> A r.Z and U_j n V_k <= bot for all j, k: without the test, the
         elimination of the A r.X_i, two alternatives each, built 2^n intermediate clauses).
-        Each of the two deeper tests stops after DOOMED_TEST_LIMIT subsumption tests (an
-        optimisation only: then the clause is kept); positions with more alternatives are tried
-        first."""
+        Positions with more alternatives are tried first. The budget of subsumption tests is
+        proportional to the input of the tests (an optimisation only: when it is used up the
+        clause is kept): the first pass over the alternatives (one test per alternative just
+        collected) and the complete test of the first pair of positions (at most a * a' tests
+        for a and a' alternatives, which is the number of clauses that eliminating these two
+        literals would make from this clause) are always done, further passes and pairs share
+        DOOMED_TEST_LIMIT more tests each (audit round 6: a fixed bound of 128 tests gave up on
+        12 x 11 incompatible alternatives, or on more than 128 alternatives in all)."""
         rv = self._role_vars
         if not rv:
             return False
@@ -440,7 +470,7 @@ class subH(Hypergraph_ont):
         # the positions with the most alternatives first (they multiply the intermediate
         # clauses most); run-independent order, so the bounded tests are too
         positions.sort(key=lambda alts: -len(alts))
-        budget = [self.DOOMED_TEST_LIMIT]
+        budget = [self.DOOMED_TEST_LIMIT + sum(len(alts) for alts in positions)]
 
         def hopeless(t, h):
             # None if the budget is used up
@@ -469,7 +499,7 @@ class subH(Hypergraph_ont):
             if budget[0] <= 0:
                 return False
         positions = [alts for alts in positions if len(alts) > 1]
-        budget[0] = self.DOOMED_TEST_LIMIT
+        budget[0] = self.DOOMED_TEST_LIMIT + (len(positions[0]) * len(positions[1]) if len(positions) > 1 else 0)
         for j in range(len(positions)):
             for k in range(j + 1, len(positions)):
                 compatible = False
@@ -828,15 +858,20 @@ class subH(Hypergraph_ont):
     def propagate_singleton_conflicts(self, edges):
         """pre[r] graphs: apply the r-Rule at once with the conflicts among edges (and those
         derived from them) whose conclusions subsume a premise:
-          (a) a singleton conflict not D (n = 1) with every premise C u E s.D: its conclusion C
-              subsumes the premise;
+          (a) a conflict not D_1 u ... u not D_k (k >= 1) with a definer D = D_i such that
+              every other D_j has an unconditional universal top <= A s.D_j, with every premise
+              C u E s.D and the k - 1 clauses top <= A s.D_j as the universal premises (pattern
+              (a) of role_rule_premise_patterns): its conclusion C subsumes the premise (for
+              k = 1 a singleton conflict not D; audit round 6: also for k > 1, e.g. X_i <= E s.Y_i,
+              top <= A s.(not Y_i): the conflict not D_(Y_i) u not D_(not Y_i));
           (b) a conflict not D_1 u ... u not D_k (k >= 1) all of whose definers have an
               unconditional universal top <= A s.D_i (s has no successor at all: it would be in
               every D_i), with every premise C u E s.X, any X, and the k clauses top <= A s.D_i
               as the universal premises (pattern (b) of role_rule_premise_patterns if X is not
               among the D_i, pattern (a) otherwise; the universal premises add nothing): its
-              conclusion C subsumes the premise. The same is checked when a clause
-              top <= A s.D is added (with the conflicts containing D).
+              conclusion C subsumes the premise.
+        (a) and (b) are also checked when a clause top <= A s.D is added (with the conflicts
+        containing D).
         The subsumed premises are deleted. Returns the names of the changed clauses.
 
         Interleaving these r-Rule steps with the elimination of the concept names (instead of
@@ -858,9 +893,15 @@ class subH(Hypergraph_ont):
             jobs = []   # (role literal to remove, premises besides the clause containing it)
             tail, head = self.ftail(e), self.fhead(e)
             if head == {-1} and self._is_conflict_tail(tail):
-                if len(tail) == 1:
-                    (D,) = tail
-                    jobs = [(node, [e]) for node in self._exists_of(D)]
+                missing = {}
+                for D in sorted(tail):
+                    for node in self._exists_of(D):
+                        s = self.get_role(node)
+                        if s not in missing:
+                            missing[s] = self._universal_cover(tail, s)
+                        univs, without = missing[s]
+                        if without == [D]:
+                            jobs.append((node, [e] + univs))
                 for s in self._common_universal_roles(tail):
                     univs = self._unconditional_universals(tail, s)
                     if univs is not None:
@@ -876,9 +917,13 @@ class subH(Hypergraph_ont):
                     c_tail = self.ftail(c)
                     if self.fhead(c) != {-1} or not self._is_conflict_tail(c_tail):
                         continue
-                    univs = self._unconditional_universals(c_tail, s)
-                    if univs is not None:
+                    univs, without = self._universal_cover(c_tail, s)
+                    if not without:
                         jobs += [(n, [c] + univs) for n in self._exists_of_role(s)]
+                    elif len(without) == 1:
+                        n = frozenset(['E', s, without[0]])
+                        if self._backward_star.get(n):
+                            jobs.append((n, [c] + univs))
             for node, premises in jobs:
                 pre = [f"{self.type}:{x}" for x in premises]
                 for p in sorted(self._backward_star.get(node, ()), key=_edge_order):
@@ -927,6 +972,17 @@ class subH(Hypergraph_ont):
                 return None
             univs.append(self.get_hyperedge_id({0}, {node}))
         return univs
+
+    def _universal_cover(self, tail, s):
+        # (ids of the clauses top <= A s.D present for D in tail, the other D of tail)
+        univs, without = [], []
+        for D in sorted(tail):
+            node = frozenset(['A', s, D])
+            if self.has_hyperedge({0}, {node}):
+                univs.append(self.get_hyperedge_id({0}, {node}))
+            else:
+                without.append(D)
+        return univs, without
 
     def _exists_of(self, D):
         # the existential role literals E s.D (s not in the signature) of the graph
@@ -1147,16 +1203,21 @@ class subH(Hypergraph_ont):
         m_tail, m_head = frozenset(m_tail), frozenset(m_head)
 
         order = sorted(range(len(alternatives)), key=lambda k: (len(alternatives[k]), k))
-        tail, head, premises = frozenset(), frozenset(extra_head), ()
+        # the single-alternative positions: their premises (base) are in every conclusion, and
+        # are stored once, not in every partial conclusion (audit round 6: m conclusions with
+        # n common premises stored m x n premise references)
+        tail, head, base, base_set = set(), set(extra_head), [], set()
         for k in order:
             if len(alternatives[k]) == 1:
                 e_k, tail_k, head_k = alternatives[k][0]
-                if e_k in premises:
+                if e_k in base_set:
                     return set([])
-                tail, head, premises = tail | tail_k, head | head_k, premises + (e_k,)
-        base = premises   # the premises of the single-alternative positions (in every conclusion)
-        # partial conclusion (tail, head) -> premise edges used for it
-        partial = {(tail, head): premises}
+                tail |= tail_k
+                head |= head_k
+                base.append(e_k)
+                base_set.add(e_k)
+        # partial conclusion (tail, head) -> premise edges used for it besides base
+        partial = {(frozenset(tail), frozenset(head)): ()}
         for k in order:
             if len(alternatives[k]) == 1:
                 continue
@@ -1165,6 +1226,8 @@ class subH(Hypergraph_ont):
             # distinct partial conclusions of equal size are not compared
             by_size = {}
             for e_k, tail_k, head_k in alternatives[k]:
+                if e_k in base_set:
+                    continue
                 for (tail, head), premises in partial.items():
                     if e_k in premises:
                         continue
@@ -1202,7 +1265,7 @@ class subH(Hypergraph_ont):
             self.horn_coding.add_inferences(shared, atom)
             shared = [atom]
         for (tail, head), premises in partial.items():
-            pre_edges = shared + [f"{self.type}:{e_k}" for e_k in premises[len(base):]]
+            pre_edges = shared + [f"{self.type}:{e_k}" for e_k in premises]
             new_id = self.add_derived_clause(tail, head, pre_edges)
             if new_id is not None:
                 updated_edges.add(new_id)

@@ -66,11 +66,17 @@ class horn_encoding(object):
         its premises (the size of the proof tree, an upper bound of its number of answer
         literals). Atoms are justified in order of cost and every premise of a chosen inference
         is justified before its conclusion, so the justifications form an acyclic, grounded
-        proof DAG. Time O(E log E) and memory O(E) for E recorded premise references; no
-        support set is materialised (they are collected once, by _leaves). Costs are exact
-        Python integers: a tree cost can grow exponentially with the depth of a shared proof
-        DAG, and binary64 floats would make distinct costs above 2^53 equal (or infinite), so
-        the cheaper of two proofs could lose the tie-break (audit round 5)."""
+        proof DAG. O(E log E) heap operations and additions, and O(E) stored references and
+        costs, for E recorded premise references; no support set is materialised (they are
+        collected once, by _leaves). Costs are exact Python integers: a tree cost can grow
+        exponentially with the depth of a shared proof DAG, and binary64 floats would make
+        distinct costs above 2^53 equal (or infinite), so the cheaper of two proofs could lose
+        the tie-break (audit round 5). These bounds count an integer operation and a stored
+        cost as one unit: a cost has O(d log E) bits for a proof DAG of depth d (it is at most
+        E^d), so in bit operations the time is O(E log E * d log E) and the memory
+        O(E * d log E) bits, e.g. quadratic for a chain of E doubling inferences (audit
+        round 6). Costs stay small (one machine word) unless proof trees are exponentially
+        larger than their DAGs."""
         reachable, stack = set([root]), [root]
         while stack:
             atom = stack.pop()

@@ -48,10 +48,9 @@ class resolution(Hypergraph_ont):
         self.sub_H = subH(None, f'pre[{r}]')
         self.sub_H.horn_coding = horn_encod
         assert self.sub_H.horn_coding.answer_literals
-        # role literals of every definer in cl(O): clauses whose definers can never form a
-        # conflict of D_Sigma(O) are not derived (subH.unusable_definers)
-        self.sub_H.definer_literals = self.definer_literals()
-        self.sub_H.definer_parents = self.definer_parents()
+        # role literals of every definer in the clauses avaliable_edegs: clauses whose definers
+        # can never form a conflict of D_Sigma(O) are not derived (subH.unusable_definers)
+        self.sub_H.definer_literals, self.sub_H.definer_parents = self.definer_metadata(avaliable_edegs)
         self.sub_H.iso_role = r
 
         # find all definers that under role restriction "Q r."
@@ -90,19 +89,33 @@ class resolution(Hypergraph_ont):
 
         return result_subPe
 
-    def definer_literals(self):
-        # definer -> {(Q, role)} of its literals Q role.D in cl(O) (computed once)
-        if getattr(self, '_definer_literals', None) is None:
-            self._definer_literals = {
-                D: {('E' if 'E' in q else 'A', self.get_role(q)) for q in QrDs} for D, QrDs in self.D2QrD.items()}
-        return self._definer_literals
-
-    def definer_parents(self):
-        # definer -> the definers of the tail of the clauses of cl(O) with its literal (direct
-        # parents, D_order)
-        if getattr(self, '_definer_parents', None) is None:
-            self._definer_parents = {D: frozenset(ps) for D, ps in self.D_order.items()}
-        return self._definer_parents
+    def definer_metadata(self, edges):
+        """(definer -> {(Q, role)} of its literals Q role.D, definer -> the definers of the
+        tails of the clauses with such a literal) in the clauses edges (the star module after
+        subsumption_minimal), computed once per edge set. Role isolation (unusable_definers,
+        useless_definers) needs a superset of the role literals of its graph and, for each
+        literal Q s.D of a clause of its graph, the definers that every such clause has in its
+        tail: the graph consists of clauses of edges and their conclusions, which create no role
+        literal and keep the tails of the premises whose literals they keep, so the literals and
+        tails of edges suffice. Taking them from edges instead of cl(O) (audit round 6) drops
+        the literals of the clauses deleted as subsumed: e.g. A <= bot subsumes A <= E r.W, and
+        the definer of W, with no literal left, is then unusable (it can be read as empty), not
+        a definer with a literal E r.D_W whose empty parent set is always usable."""
+        key = frozenset(edges)
+        cached = getattr(self, '_definer_metadata', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        lits, parents = {}, {}
+        for e in key:
+            tail_definers = [n for n in self.get_hyperedge_tail(e) if isinstance(n, str) and n[:1] == 'D']
+            for n in self.get_hyperedge_head(e):
+                if isinstance(n, frozenset):
+                    D, r = self.get_role_and_definer(n)
+                    lits.setdefault(D, set()).add(('E' if 'E' in n else 'A', r))
+                    parents.setdefault(D, set()).update(tail_definers)
+        result = (lits, {D: frozenset(ps) for D, ps in parents.items()})
+        self._definer_metadata = (key, result)
+        return result
 
     def get_result(self, type='edge_id', r=None):
         """Collect the clauses not D_1 u ... u not D_n of the saturated sub-hypergraph that belong

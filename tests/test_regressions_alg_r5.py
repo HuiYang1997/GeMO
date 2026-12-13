@@ -172,7 +172,7 @@ def test_distinct_merges_bounded(tmp_path):
 
 def test_merge_budget_keeps_equivalent_expressions():
     E_ = ExprTable()
-    E_.merge_budget = 0
+    E_.MERGE_BUDGET = E_.MERGE_FACTOR = 0
     p, q = E_.name("<p>"), E_.name("<q>")
     c = E_.conj([E_.quant('all', 'r', p), E_.quant('all', 'r', q)])
     assert E_.nodes[c][0] == 'and'    # kept apart (equivalent to A r.(p n q))
