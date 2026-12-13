@@ -109,8 +109,9 @@ class ChildProcesses:
         with self._lock:
             self._closed = True
             procs = list(self._procs)
-        for proc in procs:
-            _stop(proc)
+        with _Launching():   # a SIGTERM meanwhile is raised once all are stopped
+            for proc in procs:
+                _stop(proc)
 
     # the processes of the run executing in the current thread (set by api._with_deadline
     # in the worker threads)
@@ -128,19 +129,21 @@ class ChildProcesses:
 
 
 def _stop(proc):
-    """Terminate and reap a child process."""
-    if proc.poll() is None:
+    """Terminate and reap a child process, with SIGTERM deferred (see _Launching): a SystemExit
+    raised while waiting for the child would leave it running, and no longer registered."""
+    with _Launching():
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            except OSError:
+                pass
         try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        except OSError:
+            proc.wait()
+        except Exception:
             pass
-    try:
-        proc.wait()
-    except Exception:
-        pass
 
 
 def run_java(args, timeout=None):
@@ -165,7 +168,7 @@ def run_java(args, timeout=None):
         raise
     finally:
         if proc is not None:
-            if group is not None:
+            if group is not None and proc.poll() is not None:   # else terminate() stops it
                 group.discard(proc)
             if proc.stdout:
                 proc.stdout.close()

@@ -7,9 +7,12 @@ import java.util.List;
 
 /**
  * Renders a signature in the format read by GeMo: the first line holds the concept names, the
- * second line the role names, names separated by single spaces. Names are full IRIs. GeMo
- * separates names by the ASCII characters space, tab, form feed and vertical tab only (other
- * Unicode spaces, e.g. U+00A0, may occur in IRIs), and lines by CR / LF.
+ * second line the role names, names separated by single spaces. Names are full IRIs, written as
+ * {@code <IRI>} (GeMo removes the first and last character of a name in angle brackets, whatever
+ * the IRI): so no IRI is read as GeMo's shorthand owl:Thing / owl:Nothing, and an IRI that
+ * begins with U+FEFF is not taken for the byte order mark that GeMo skips at the start of the
+ * file. GeMo separates names by the ASCII characters space, tab, form feed and vertical tab only
+ * (other Unicode spaces, e.g. U+00A0, may occur in IRIs), and lines by CR / LF.
  */
 public final class SignatureFile {
 
@@ -59,7 +62,7 @@ public final class SignatureFile {
                             "The " + kind + " name '" + n + "' contains whitespace, which GeMo's signature format does not allow.");
                 }
             }
-            out.add(n);
+            out.add("<" + n + ">");
         }
         return String.join(" ", out);
     }

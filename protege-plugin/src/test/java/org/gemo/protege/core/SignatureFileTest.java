@@ -14,12 +14,19 @@ class SignatureFileTest {
     void rendersTwoLinesAndDropsDuplicates() {
         String s = SignatureFile.render(Arrays.asList("http://x#A", "http://x#B", "http://x#A"),
                 Collections.singletonList("http://x#r"));
-        assertEquals("http://x#A http://x#B\nhttp://x#r\n", s);
+        assertEquals("<http://x#A> <http://x#B>\n<http://x#r>\n", s);
     }
 
     @Test
     void emptyRoleLineIsKept() {
-        assertEquals("A\n\n", SignatureFile.render(Collections.singletonList("A"), Collections.emptyList()));
+        assertEquals("<A>\n\n", SignatureFile.render(Collections.singletonList("A"), Collections.emptyList()));
+    }
+
+    @Test
+    void aLeadingByteOrderMarkCharacterStaysPartOfTheName() {
+        // io-api-plugin#15 (round 4): GeMo skips U+FEFF at the start of the file
+        String s = SignatureFile.render(Arrays.asList("\uFEFFA", "urn:B"), Collections.emptyList());
+        assertEquals("<\uFEFFA> <urn:B>\n\n", s);
     }
 
     @Test

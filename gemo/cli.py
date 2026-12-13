@@ -80,9 +80,9 @@ def _key(st):
 
 
 def _identity(path):
-    """(identity, shareable) of a destination or input path: the file it refers to if it exists
-    (for '-': the file open as standard output, so '-' and /dev/stdout are one destination, and
-    '-' redirected to an input file is that file), else the resolved path."""
+    """(identity, shareable) of a destination: the file it refers to if it exists (for '-': the
+    file open as standard output, so '-' and /dev/stdout are one destination, and '-' redirected
+    to an input file is that file), else the resolved path."""
     if path == STDOUT:
         fd = _stdout_fd()
         try:
@@ -95,16 +95,48 @@ def _identity(path):
         return ("path", os.path.realpath(path)), False
 
 
+def _input_identity(path):
+    """Identity of an input path (a file name, also if it is '-'): the file it refers to if it
+    exists, else the resolved path (the run then refuses the input)."""
+    try:
+        return _key(os.stat(path))[0]
+    except OSError:
+        return "path", os.path.realpath(path)
+
+
+def _stderr_identity():
+    """Identity of the standard error if it is a regular file (where the diagnostics go, which
+    would corrupt an output written to the same file), else None."""
+    try:
+        st = os.fstat(sys.stderr.fileno())
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+    return _key(st)[0] if stat.S_ISREG(st.st_mode) else None
+
+
 def _destinations(args):
     return [(name, d) for name, d in (("output", args.output), ("--deductive-module", args.deductive_module),
                                       ("--general-module", args.general_module), ("--summary", args.summary))
             if d is not None]
 
 
-def _input_conflict(args, inputs):
+def _protected(keys, inputs):
+    """The identities that no destination may have: keys (identities of the inputs when they were
+    read) and the current identities of the input paths."""
+    return set(keys) | {_input_identity(p) for p in inputs}
+
+
+def _input_conflict(args, keys, inputs):
     """The destinations (option name, path) that are one of the input files."""
-    protected = {_identity(p)[0] for p in inputs}
+    protected = _protected(keys, inputs)
     return [(name, d) for name, d in _destinations(args) if _identity(d)[0] in protected]
+
+
+SUMMARY_GRACE = 5.0   # seconds after the time limit in which a summary (e.g. of the time-out) may be written
+
+
+def _summary_deadline(deadline):
+    return None if deadline is None else max(deadline, time.monotonic()) + SUMMARY_GRACE
 
 
 def main(argv=None):
@@ -116,9 +148,18 @@ def main(argv=None):
     ids = [key for key, shareable in map(_identity, dests) if not shareable]
     if len(ids) != len(set(ids)) or dests.count(STDOUT) > 1:
         parser.error("output, --deductive-module, --general-module and --summary must be different destinations")
-    conflict = _input_conflict(args, [args.ontology, args.signature])
+    inputs = [args.ontology, args.signature]
+    keys = {_input_identity(p) for p in inputs}   # the input files as they are now
+    conflict = _input_conflict(args, keys, inputs)
     if conflict:
         parser.error("an output destination is one of the input files: " + " ".join(f"{n} {d}" for n, d in conflict))
+    err = _stderr_identity()
+    conflict = [(n, d) for n, d in _destinations(args) if err is not None and _identity(d)[0] == err]
+    if conflict:
+        parser.error("an output destination is the file of the standard error, where the diagnostics go: "
+                     + " ".join(f"{n} {d}" for n, d in conflict))
+    if err is not None:
+        keys.add(err)
     logging.basicConfig(stream=sys.stderr, level=logging.DEBUG if args.verbose else logging.WARNING,
                         format="%(message)s")
     # on SIGTERM (e.g. cancellation by the Protege plugin) exit through the normal clean-up,
@@ -128,7 +169,6 @@ def main(argv=None):
         signal.signal(signal.SIGTERM, sigterm_exit)
     except (ValueError, OSError, AttributeError):  # not in the main thread / not supported
         pass
-    inputs = [args.ontology, args.signature]
 
     try:
         result = compute_general_module(
@@ -138,12 +178,13 @@ def main(argv=None):
             timeout=args.timeout,
             workspace=args.keep_workspace,
             keep_workspace=args.keep_workspace is not None)
-    except FileNotFoundError as e:
-        print(f"gemo: file not found: {e}", file=sys.stderr)
+    except (FileNotFoundError, ValueError) as e:
+        message = f"file not found: {e}" if isinstance(e, FileNotFoundError) else str(e)
+        print(f"gemo: {message}", file=sys.stderr)
         if args.summary is not None:
             # the documents of the input are not known: an existing file is not overwritten
-            _write_summary(args.summary, {"status": "error", "message": f"file not found: {e}"},
-                           inputs, exclusive=True, deadline=deadline)
+            _write_summary(args.summary, {"status": "error", "message": message},
+                           keys, inputs, exclusive=True, deadline=_summary_deadline(deadline))
         return 1
 
     if result.workspace:
@@ -155,16 +196,19 @@ def main(argv=None):
     # the documents of the imports closure are known only now: never overwrite one of them. If
     # the list is incomplete (the run stopped before the input was read, or a document could
     # not be located), only new files, non-regular files and the standard output are written.
+    # The input files are also protected by their identities when they were read (an input moved
+    # in the meantime, e.g. onto an output path, is still refused).
     inputs = inputs + list(result.input_documents)
+    keys |= {("file",) + tuple(i) for i in result.input_identities}
     exclusive = not result.input_documents_complete
-    conflict = _input_conflict(args, inputs)
+    conflict = _input_conflict(args, keys, inputs)
     if conflict:
         result.status = "error"
         result.message = "an output destination is a document of the input (nothing written): " + \
             " ".join(f"{n} {d}" for n, d in conflict)
         print(f"gemo: error: {result.message}", file=sys.stderr)
         if args.summary is not None and ("--summary", args.summary) not in conflict:
-            _write_summary(args.summary, result.summary(), inputs, exclusive, deadline)
+            _write_summary(args.summary, result.summary(), keys, inputs, exclusive, _summary_deadline(deadline))
         return 1
 
     written = []
@@ -175,13 +219,14 @@ def main(argv=None):
         if args.general_module is not None:
             outputs.append(("--general-module", args.general_module, result.gm))
         try:
-            written = _publish(outputs, inputs, exclusive, deadline)
+            written = _publish(outputs, keys, inputs, exclusive, deadline)
         except (_Refused, _WriteTimeout, OSError, ValueError) as e:
             result.status = "timeout" if isinstance(e, _WriteTimeout) else "error"
             result.message = f"cannot write result: {e}"
             print(f"gemo: {result.status}: {result.message}", file=sys.stderr)
-            if args.summary is not None:
-                _write_summary(args.summary, result.summary(), inputs, exclusive, deadline)
+            if args.summary is not None and not _write_summary(args.summary, result.summary(), keys, inputs,
+                                                               exclusive, _summary_deadline(deadline)):
+                return 1
             return 3 if result.status == "timeout" else 1
         gs = result.stats.get("gm_star", {})
         print(f"gemo: gm* written to {args.output if args.output != STDOUT else 'standard output'} "
@@ -197,33 +242,37 @@ def main(argv=None):
             summary["outputs"] = {"gm_star": args.output, "deductive_module": args.deductive_module,
                                   "general_module": args.general_module}
         # the summary must not replace one of the results just written either
-        ok = _write_summary(args.summary, summary, inputs, exclusive, deadline, written)
+        ok = _write_summary(args.summary, summary, keys, inputs, exclusive, _summary_deadline(deadline), written)
 
     if not ok:
         return 1
     return {"ok": 0, "timeout": 3}.get(result.status, 1)
 
 
-def _write_summary(path, summary, inputs, exclusive, deadline, written=()):
+def _write_summary(path, summary, keys, inputs, exclusive, deadline, written=()):
     """Write the JSON summary; False (and a message) if it cannot be written."""
     try:
-        _publish([("--summary", path, json.dumps(summary, indent=2) + "\n")], inputs, exclusive, deadline, written)
+        _publish([("--summary", path, json.dumps(summary, indent=2) + "\n")], keys, inputs, exclusive, deadline,
+                 written)
         return True
     except (_Refused, _WriteTimeout, OSError, ValueError) as e:
         print(f"gemo: error: cannot write summary: {e}", file=sys.stderr)
         return False
 
 
-def _publish(items, inputs, exclusive, deadline, written=()):
+def _publish(items, keys, inputs, exclusive, deadline, written=()):
     """Write the texts of items [(option, destination, text)], UTF-8 encoded, as one step.
 
     Every destination is first opened without truncating it and the open file is checked (so
     that a destination replaced after the checks of main, e.g. by a symbolic link to an input,
-    is still refused): it must not be one of the input files, one of the files written, nor
-    (exclusive) an existing regular file. Only then are the files truncated and written.
-    deadline (time.monotonic()): opening a named pipe and writing to a pipe, terminal or socket
-    stop when it is reached (_WriteTimeout). Returns the identities of the files written."""
-    protected = {_identity(p)[0] for p in inputs} | set(written)
+    is still refused): it must not be one of the input files (identities keys, or the current
+    identities of the paths inputs), one of the files written, nor (exclusive) an existing
+    regular file (for the standard output, which the shell has opened: a non-empty one). Only
+    then are the files truncated and written. deadline (time.monotonic()): nothing is opened,
+    truncated or written once it is reached, and opening a named pipe or writing to a pipe,
+    terminal or socket stops when it is reached (_WriteTimeout). Returns the identities of the
+    files written."""
+    protected = _protected(keys, inputs) | set(written)
     opened = []   # [option, destination, fd, own, created, regular, key, text]
     try:
         for name, dest, text in items:
@@ -237,10 +286,11 @@ def _publish(items, inputs, exclusive, deadline, written=()):
             opened[-1][5:7] = [regular, None if shareable else key]
             if key in protected:
                 raise _Refused(f"{name} {dest} is one of the input files or another output")
-            if exclusive and regular and not created and own:
-                raise _Refused(f"{name} {dest} exists, and not every document of the input is known "
-                               "(the run stopped before the input was read, or an imported document "
-                               "could not be located): it is not overwritten")
+            if exclusive and regular and not created and (own or st.st_size > 0):
+                raise _Refused(f"{name} {dest} exists" + ("" if own else " (a non-empty file)")
+                               + ", and not every document of the input is known (the run stopped before "
+                               "the input was read, or an imported document could not be located): "
+                               "it is not overwritten")
             if not shareable:
                 protected.add(key)
     except BaseException:
@@ -250,9 +300,16 @@ def _publish(items, inputs, exclusive, deadline, written=()):
             if own:
                 os.close(fd)
         raise
-    keys = []
+    done = []
     try:
-        for name, dest, fd, own, created, regular, key, text in opened:
+        for i, (name, dest, fd, own, created, regular, key, text) in enumerate(opened):
+            try:
+                _check_deadline(deadline, f"before writing {name} {dest}")
+            except _WriteTimeout:
+                for _, later, fd_later, _, created_later, _, _, _ in opened[i:]:
+                    if created_later:   # created for this run and still empty
+                        _remove_created(later, fd_later)
+                raise
             if own and regular:
                 os.ftruncate(fd, 0)
             try:
@@ -264,18 +321,24 @@ def _publish(items, inputs, exclusive, deadline, written=()):
                     _silence_stdout(fd)
                 raise
             if key is not None:
-                keys.append(key)
+                done.append(key)
     finally:
         for name, dest, fd, own, created, regular, key, text in opened:
             if own:
                 os.close(fd)
-    return keys
+    return done
+
+
+def _check_deadline(deadline, what):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _WriteTimeout(f"time limit reached {what}")
 
 
 def _open(dest, exclusive, deadline):
     """(descriptor, own, created) of a destination, opened for writing without truncation; -1
     for a replaced sys.stdout without a descriptor. A named pipe without a reader is waited for
     until the deadline."""
+    _check_deadline(deadline, f"before opening {dest}")
     if dest == STDOUT:
         fd = _stdout_fd()
         try:
@@ -327,6 +390,8 @@ def _write_all(fd, data, regular, deadline):
     view, done = memoryview(data), 0
     chunk = getattr(select, "PIPE_BUF", 512) if wait and not _non_blocking(fd) else 1 << 20
     while done < len(view):
+        if deadline is not None and not wait and time.monotonic() >= deadline:
+            raise _WriteTimeout()
         if wait:
             left = deadline - time.monotonic()
             if not poll.poll(max(0, int(left * 1000))):

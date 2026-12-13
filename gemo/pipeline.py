@@ -454,7 +454,7 @@ class traversalH(resolution):
                 # and the unbracketed shorthands owl:Thing / owl:Nothing (if the ontology has
                 # no class or role with that IRI) are the constants
                 constant = name in _CONSTANTS or (not bracketed and name in _SHORTHANDS and name not in classes
-                                                  and (i == 0 or name not in roles))
+                                                  and name not in roles)
                 is_c = i != 1 and (name in classes or constant)
                 is_r = i == 1 or (i > 1 and not is_c)
                 if is_c:

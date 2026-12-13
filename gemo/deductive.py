@@ -15,6 +15,7 @@ import shutil
 
 from .hypergraph_ont import (CLAUSES_JAR, Hypergraph_ont, JavaTimeout, _INTERNAL_DEFINER,
                              remaining, run_java)
+from .api import java_path
 from .tools import log
 
 TOOLS_JAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jars", "gemo-tools.jar")
@@ -132,7 +133,7 @@ def deductive_module_axioms(h, traced_clauses, snapshot, workspace, deadline=Non
     split_dir = os.path.join(workspace, "split")
     shutil.rmtree(split_dir, ignore_errors=True)  # stale files of an earlier run
     run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "split-normalise",
-              snapshot.path, split_dir], timeout=remaining(deadline))
+              java_path(snapshot.path), java_path(split_dir)], timeout=remaining(deadline))
     with open(os.path.join(split_dir, "count.txt"), encoding="utf-8") as f:
         n_axioms = int(f.read().strip())
 
@@ -172,7 +173,8 @@ def deductive_module_axioms(h, traced_clauses, snapshot, workspace, deadline=Non
     with open(indices, "w", encoding="utf-8") as f:
         f.write("".join(f"{i}\n" for i in sorted(chosen)))
     run_java(["-cp", os.pathsep.join([CLAUSES_JAR, TOOLS_JAR]), "GemoTools", "write-module",
-              snapshot.path, split_dir, indices, snapshot.map_path, out], timeout=remaining(deadline))
+              java_path(snapshot.path), java_path(split_dir), java_path(indices), java_path(snapshot.map_path),
+              java_path(out)], timeout=remaining(deadline))
     # newline="": literals may contain CR and CRLF, which must reach the output unchanged
     with open(out, encoding="utf-8", newline="") as f:
         text = f.read()

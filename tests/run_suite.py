@@ -17,7 +17,8 @@ directory of the gemo package that was run is printed and stored in every --out 
 so 'missing' is reported but only 'unsound' and 'sampled_missing' are counted as failures
 unless --strict is given. A LETHE check that did not complete -- ui_status ui_timeout,
 ui_error:* or ui_has_fresh_names -- is counted as "LETHE inconclusive" in the totals; with
---strict such a case is not a pass: its status is "INCONCLUSIVE ...".)
+--strict such a case is not a pass: its status is "INCONCLUSIVE ...". So is a dm whose
+subset check the oracle could not decide: subset_search_incomplete with a positive count.)
 """
 import argparse
 import concurrent.futures as cf
@@ -92,6 +93,45 @@ def loaded_gemo():
     return p.stdout.decode().strip()
 
 
+def run_group(cmd, timeout, **kw):
+    """Run cmd in a process group (session) of its own; (exit code, stdout, stderr), or
+    (None, ...) after the time-out, once every process of the group is stopped: SIGTERM (GeMo
+    then stops its JVMs itself), SIGKILL to what is left after a grace period. (subprocess.run
+    would kill the GeMo process only, leaving its JVMs running.)"""
+    import signal
+    posix = os.name == "posix"
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=posix, **kw)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired:
+        pass
+
+    def kill(sig):
+        try:
+            if posix:
+                os.killpg(p.pid, sig)
+            elif sig == signal.SIGTERM:
+                p.terminate()
+            else:   # Windows: the whole tree
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    kill(signal.SIGTERM)
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    kill(getattr(signal, "SIGKILL", signal.SIGTERM))   # JVMs that outlived GeMo, or GeMo itself
+    try:
+        out, err = p.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        out, err = b"", b""
+    return None, out, err
+
+
 def run_case(owl, args, classes):
     name = os.path.splitext(os.path.basename(owl))[0]
     sig = os.path.splitext(owl)[0] + ".sig"
@@ -105,13 +145,10 @@ def run_case(owl, args, classes):
         cmd += ["--deductive-module", dm]
     if args.gm:
         cmd += ["--general-module", gm_plain]
-    try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=args.timeout + 300,
-                           **gemo_process())
-        err = p.stderr.decode("utf-8", "replace")[-600:]
-        code = p.returncode
-    except subprocess.TimeoutExpired:
+    code, out, err = run_group(cmd, args.timeout + 300, **gemo_process())
+    if code is None:
         return {"case": name, "status": "hard-timeout", "work": work}
+    err = err.decode("utf-8", "replace")[-600:]
     rec = {"case": name, "exit": code, "gemo": args.gemo_path}
     if os.path.exists(summ):
         try:
@@ -131,7 +168,7 @@ def run_case(owl, args, classes):
     if args.dm:
         rec["dm"] = oracle(classes, owl, dm, sig, subset=True) if os.path.exists(dm) else \
             {"oracle_error": "dm not written"}
-    bad, inconclusive = [], []
+    bad, inconclusive, undecided = [], [], []
     for k in ("gm_star", "gm", "dm"):
         r = rec.get(k)
         if r is None:
@@ -144,10 +181,14 @@ def run_case(owl, args, classes):
         if r["sampled_missing"]:
             bad.append(f"{k}:sampled_missing")
         if k == "dm":
-            if r.get("not_in_O") != 0:
-                bad.append(f"{k}:not_in_O")
-            if r.get("not_in_O_all_axioms") != 0:
-                bad.append(f"{k}:not_in_O_all_axioms")
+            # with subset_search_incomplete the counts are upper bounds: a positive one is
+            # undecided (the anonymous-individual search was cut short), not a failure
+            for field in ("not_in_O", "not_in_O_all_axioms"):
+                if r.get(field) != 0:
+                    if r.get("subset_search_incomplete") and isinstance(r.get(field), int):
+                        undecided.append(f"{k}:{field}?")
+                    else:
+                        bad.append(f"{k}:{field}")
         if args.strict and r["missing"]:
             bad.append(f"{k}:lethe_missing")
         if lethe_inconclusive(r):
@@ -156,6 +197,8 @@ def run_case(owl, args, classes):
         rec["lethe_inconclusive"] = inconclusive
     if bad:
         rec["status"] = "FAIL " + ",".join(bad)
+    elif undecided:
+        rec["status"] = "INCONCLUSIVE " + ",".join(undecided)
     elif args.strict and inconclusive:
         rec["status"] = "INCONCLUSIVE " + ",".join(inconclusive)
     else:

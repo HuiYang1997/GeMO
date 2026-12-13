@@ -452,6 +452,25 @@ class GemoJobTest {
     }
 
     @Test
+    void aFailedSnapshotOfTheOntologyEndsTheJob(@TempDir Path dir) throws Exception {
+        // io-api-plugin#16 (round 4): the ontology overload took the snapshot before the job started
+        org.semanticweb.owlapi.model.OWLOntologyManager m = org.semanticweb.owlapi.apibinding.OWLManager.createOWLOntologyManager();
+        org.semanticweb.owlapi.model.OWLOntology o = m.createOntology();
+        m.removeOntology(o);   // its manager is gone: taking the snapshot throws
+        GemoJob job = new GemoJob(new GemoSettings());
+        org.junit.jupiter.api.Assertions.assertThrows(Exception.class,
+                () -> job.run(o, Arrays.asList("urn:A"), Collections.emptyList(), dir, line -> { }));
+        assertFalse(job.cancel(), "the job has failed: a cancellation is no longer accepted");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> job.run(o, Arrays.asList("urn:A"), Collections.emptyList(), dir, line -> { }),
+                "a job runs only once");
+        // a cancellation accepted before the run: a cancelled result, the ontology is not read
+        GemoJob job2 = new GemoJob(new GemoSettings());
+        assertTrue(job2.cancel());
+        assertEquals("cancelled", job2.run(o, Arrays.asList("urn:A"), Collections.emptyList(), dir, line -> { }).status());
+    }
+
+    @Test
     void aCancelAcceptedBeforeAFailureGivesACancelledResult(@TempDir Path dir) throws Exception {
         GemoSettings s = new GemoSettings();
         s.python = dir.resolve("no-such-python").toString();

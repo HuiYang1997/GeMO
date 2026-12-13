@@ -81,13 +81,23 @@ included; terminals and `/dev/null` may take several). Each destination is check
 is opened, before anything is written to it. If the documents of the imports closure are not
 all known (the run stopped before the input was read, or an imported document could not be
 located), an existing regular file is not overwritten: the summary (and the results) then go
-only to new files or the standard output. A summary that cannot be written makes the exit code
-1.
+only to new files or the standard output (unless it is a non-empty regular file, e.g. `>>`
+appending to a file). The input files stay protected by their identity when they were read,
+also if they are moved meanwhile, and an imported document that the OWL API reached through an
+HTTP redirect to a local file counts as well. No output may be the file of the standard error
+(where the diagnostics go). Nothing is written once the time limit is reached; a summary
+(e.g. of the time-out) gets a few more seconds. A summary that cannot be written makes the exit
+code 1. Input file names must be UTF-8 (and, outside a UTF-8 locale, ASCII): the Java tools
+must open exactly the file that GeMo checked, and the ontology file read is checked to be that
+file.
 
 **dm** consists of axioms of the imports closure exactly as the OWL API reads them, with their
 annotations (anonymous individuals shared between axioms stay shared), plus the declaration
-axioms of O for its entities; GeMo checks that OWL functional syntax reproduces every axiom it
-copies.
+axioms of O for its entities and for the entities of these declarations (e.g. the annotation
+properties of their annotations); GeMo checks that OWL functional syntax reproduces every axiom
+it copies, declarations included (a declaration that it does not reproduce is left out). The
+copy of the input that GeMo works on must reproduce the logical content of every logical axiom
+of the input, otherwise the run fails.
 
 ### Python API
 

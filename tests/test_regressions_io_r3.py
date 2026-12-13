@@ -116,7 +116,7 @@ def test_destination_replaced_by_a_link_to_an_input_is_refused(tmp_path):
     os.symlink(o, str(tmp_path / "second.owl"))
     with pytest.raises(gemo_cli._Refused):
         gemo_cli._publish([("output", str(tmp_path / "first.owl"), "x"),
-                           ("--general-module", str(tmp_path / "second.owl"), "y")], [o], False, None)
+                           ("--general-module", str(tmp_path / "second.owl"), "y")], (), [o], False, None)
     assert (tmp_path / "o.owl").read_text() == F
     assert not (tmp_path / "first.owl").exists()   # created for this call, removed again
 

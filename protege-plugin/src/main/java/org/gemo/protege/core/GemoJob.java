@@ -108,7 +108,11 @@ public final class GemoJob {
      */
     public GemoResult run(OWLOntology ontology, Collection<String> concepts, Collection<String> roles,
             Path workDir, ProcessRunner.LineListener log) throws Exception {
-        return run(snapshot(ontology), concepts, roles, workDir, log);
+        start();
+        // the snapshot is taken inside the job, so that its failure ends the job (as FAILED, or
+        // cancelled if a cancellation was accepted before)
+        return terminate(() -> state.get() == CANCELLED ? GemoResult.cancelledBeforeStart()
+                : exportAndExecute(snapshot(ontology), concepts, roles, workDir, log));
     }
 
     /**
@@ -119,20 +123,23 @@ public final class GemoJob {
     public GemoResult run(Collection<? extends OWLAxiom> axioms, Collection<String> concepts,
             Collection<String> roles, Path workDir, ProcessRunner.LineListener log) throws Exception {
         start();
-        return terminate(() -> {
-            settings.validate();
-            Path dir = Files.createTempDirectory(workDir.toRealPath(), "gemo-job-");
-            Path ont = dir.resolve("ontology.owl");
-            Path sig = dir.resolve("signature.txt");
-            Path out = Files.createDirectories(dir.resolve("out"));
-            if (state.get() == CANCELLED) {
-                return GemoResult.cancelledBeforeStart();
-            }
-            log.onLine("[plugin] exporting the active ontology to " + ont);
-            exportAxioms(axioms, ont);
-            Files.write(sig, SignatureFile.render(concepts, roles).getBytes(StandardCharsets.UTF_8));
-            return execute(ont, sig, out, log);
-        });
+        return terminate(() -> exportAndExecute(axioms, concepts, roles, workDir, log));
+    }
+
+    private GemoResult exportAndExecute(Collection<? extends OWLAxiom> axioms, Collection<String> concepts,
+            Collection<String> roles, Path workDir, ProcessRunner.LineListener log) throws Exception {
+        settings.validate();
+        Path dir = Files.createTempDirectory(workDir.toRealPath(), "gemo-job-");
+        Path ont = dir.resolve("ontology.owl");
+        Path sig = dir.resolve("signature.txt");
+        Path out = Files.createDirectories(dir.resolve("out"));
+        if (state.get() == CANCELLED) {
+            return GemoResult.cancelledBeforeStart();
+        }
+        log.onLine("[plugin] exporting the active ontology to " + ont);
+        exportAxioms(axioms, ont);
+        Files.write(sig, SignatureFile.render(concepts, roles).getBytes(StandardCharsets.UTF_8));
+        return execute(ont, sig, out, log);
     }
 
     /**
