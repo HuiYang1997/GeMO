@@ -130,6 +130,12 @@ it copies, declarations included (a declaration that it does not reproduce is le
 copy of the input that GeMo works on must reproduce the logical content of every logical axiom
 of the input, otherwise the run fails.
 
+**Reproducibility.** The command line gives byte-identical results on every run of the same
+input: on POSIX it re-executes itself with `PYTHONHASHSEED=0` when that variable is not set
+(Python's per-process string-hash randomisation decides which of several equally cheap proofs
+dm uses), and the snapshot is written in a fixed axiom order. On Windows set `PYTHONHASHSEED`
+yourself (the Protégé plugin does); the Python API uses the interpreter's seed.
+
 ### Python API
 
 ```python

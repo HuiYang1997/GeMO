@@ -485,6 +485,31 @@ def _summary_deadline(deadline):
     return None if deadline is None else max(deadline, time.monotonic()) + SUMMARY_GRACE
 
 
+def _fixed_hash_seed():
+    """Run the command line under a fixed string-hash seed. Python randomises the hash of str per
+    process, and the iteration order of sets and dicts of names decides which of several equally
+    cheap proofs the algorithm records, so dm (never gm* or gm, and always a correct module) could
+    differ from run to run on the same input (audit round 7). If PYTHONHASHSEED is not set, the
+    process replaces itself, before reading any input or writing anything, by the same interpreter
+    (same flags) running this same package with PYTHONHASHSEED=0. Not on Windows, where exec
+    starts a new process and the caller would see this one end early; set PYTHONHASHSEED there
+    (the Protege plugin does). An in-process call of main(argv) is never re-executed."""
+    if os.environ.get("PYTHONHASHSEED") not in (None, "", "random") or os.name != "posix" or not sys.executable:
+        return
+    import subprocess
+    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = ("import sys; sys.path.insert(0, " + repr(package_parent) + "); "
+            "from gemo.cli import main; raise SystemExit(main())")
+    env = dict(os.environ, PYTHONHASHSEED="0")
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execve(sys.executable, [sys.executable] + subprocess._args_from_interpreter_flags()
+                  + ["-c", code] + sys.argv[1:], env)
+    except OSError:
+        return   # (cannot re-execute: run as is)
+
+
 def main(argv=None):
     """The command line (argv: the arguments, default sys.argv[1:]); returns the exit status.
     For the run, sys.stderr is a _Diagnostics, and the "gemo" logger writes only to it (a handler
@@ -493,6 +518,8 @@ def main(argv=None):
     given) a silenced standard error descriptor is pointed back to its file at the end, unless an
     exception (other than SystemExit) propagates, whose traceback could reach that file; the
     command line (argv None) keeps it silenced until the process exits."""
+    if argv is None:
+        _fixed_hash_seed()
     real_stderr = sys.stderr
     diag = _Diagnostics(real_stderr)   # (holds the diagnostics back from here on, see there)
     diag.set_deadline(time.monotonic() + SUMMARY_GRACE)   # until the arguments are parsed (a usage error)

@@ -66,6 +66,9 @@ public final class ProcessRunner {
         }
         pb.environment().put("PYTHONUNBUFFERED", "1");
         pb.environment().put("PYTHONIOENCODING", "utf-8");
+        // a fixed string-hash seed: GeMo's results (which of several equally cheap proofs dm uses)
+        // must not depend on Python's per-process hash randomisation
+        pb.environment().putIfAbsent("PYTHONHASHSEED", "0");
         pb.redirectErrorStream(true);
         Process p = pb.start();
         process = p;

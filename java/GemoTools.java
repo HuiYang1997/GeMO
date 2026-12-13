@@ -204,6 +204,18 @@ public class GemoTools {
     }
 
     /**
+     * The axioms in a fixed order (by their OWL API rendering). The OWL API's axiom sets iterate in
+     * an order that varies between JVM runs; the snapshot's order fixes the clause numbering of the
+     * normaliser and so the tie-break between equally cheap proofs of dm, which made dm differ
+     * between runs on the same input.
+     */
+    static List<OWLAxiom> sorted(java.util.Collection<OWLAxiom> axioms) {
+        List<OWLAxiom> list = new ArrayList<>(axioms);
+        Collections.sort(list, Comparator.comparing(Object::toString));
+        return list;
+    }
+
+    /**
      * The standard prefixes (owl:, rdf:, rdfs:, xml:, xsd:), used only for an IRI that is exactly
      * the prefix's IRI followed by a plain local name; every other IRI is written in full. The OWL
      * API abbreviates whenever the IRI starts with a prefix's IRI and ends with a local name, and
@@ -881,7 +893,7 @@ public class GemoTools {
         // the axioms of the input as the OWL API read them: the snapshot is checked against these
         Set<OWLAxiom> original = check ? new HashSet<>(flat.getAxioms()) : null;
         ByteArrayOutputStream text = new ByteArrayOutputStream();
-        write(flat, flat.getAxioms(), text);
+        write(flat, sorted(flat.getAxioms()), text);
 
         List<OWLEntity> unsafe = new ArrayList<>();
         for (OWLClass c : flat.getClassesInSignature()) {
@@ -927,7 +939,7 @@ public class GemoTools {
             }
             rename(man, flat, renaming);
             try (OutputStream o = new FileOutputStream(out)) {
-                write(flat, flat.getAxioms(), o);
+                write(flat, sorted(flat.getAxioms()), o);
             }
             System.err.println("renamed " + unsafe.size() + " name(s) that the clause format cannot represent");
         }
