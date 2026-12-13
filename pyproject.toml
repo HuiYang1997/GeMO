@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "GeMo: computation of general modules (and deductive modules) for ALC ontologies (IJCAI 2023)"
 readme = "README.md"
 requires-python = ">=3.7"
-dependencies = ["halp==1.0.0", "func_timeout>=4.3.5"]
+dependencies = ["halp==1.0.0"]
 
 [project.scripts]
 gemo = "gemo.cli:main"

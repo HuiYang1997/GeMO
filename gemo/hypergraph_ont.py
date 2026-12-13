@@ -1,5 +1,6 @@
 import copy
 import hashlib
+from collections import deque
 
 from halp.directed_hypergraph import DirectedHypergraph
 from queue import Queue
@@ -29,6 +30,10 @@ JAVA = os.environ.get("GEMO_JAVA", "java")
 
 
 _LAYOUT = " \t\r\n"
+
+
+class JavaStackOverflow(RuntimeError):
+    """Nesting beyond the stack of a bundled Java library."""
 
 
 class JavaTimeout(Exception):
@@ -78,18 +83,20 @@ def sigterm_exit(signum, frame):
 
 
 def _popen(command):
-    return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.PIPE if "GemoTools$Locality" in command else None)
 
 
 class ChildProcesses:
-    """The Java processes started for one GeMo run, by any thread (func_timeout runs parts of
-    the pipeline in worker threads). terminate() stops and reaps them and refuses new ones, so
+    """The Java processes started for one GeMo run, by any thread.
+    terminate() stops and reaps them and refuses new ones, so
     that a time-out or a signal (SIGTERM) never leaves a JVM running after the run's workspace
     is deleted. A process is created and registered under the lock (terminate() waits for a
     launch in progress) and, in the main thread, with SIGTERM deferred (_Launching)."""
 
     def __init__(self):
         self._procs = set()
+        self._locality = None
         self._closed = False
         self._lock = threading.Lock()
 
@@ -105,6 +112,39 @@ class ChildProcesses:
         with self._lock:
             self._procs.discard(proc)
 
+    def locality(self, args):
+        # One request at a time, always the same private paths. The deadline
+        # owner calls terminate() even if we are blocked reading the reply.
+        if self._locality is None:
+            tools = os.path.join(_JAR_DIR, "gemo-tools.jar")
+            args[1::2] = [os.fsencode(p).hex() for p in args[1::2]]
+            with _Launching():
+                self._locality = self.start([JAVA, "-Dfile.encoding=UTF-8", "-cp",
+                                             os.pathsep.join([LOCALITY_JAR, tools]),
+                                             "GemoTools$Locality"] + args)
+        proc = self._locality
+        proc.stdin.write(b"\n")
+        proc.stdin.flush()
+        tail = b""
+        for line in proc.stdout:
+            if line.rstrip() == b"GEMO_LOCALITY_DONE":
+                return
+            if b"java.lang.StackOverflowError" in line:
+                raise JavaStackOverflow("ontology nested too deeply for locality-module.jar")
+            tail = (tail + line)[-2000:]
+        raise RuntimeError("locality module failed: " + tail.decode("utf-8", "replace"))
+
+    def finish_locality(self):
+        # EOF after the last reply lets the JVM exit normally. Keep it
+        # registered until reaped so a timeout can still stop it meanwhile.
+        proc = self._locality
+        if proc is not None:
+            output, _ = proc.communicate()
+            if proc.returncode:
+                raise RuntimeError("locality module failed: " + output[-2000:].decode("utf-8", "replace"))
+            self.discard(proc)
+            self._locality = None
+
     def terminate(self):
         with _Launching():   # a SIGTERM meanwhile is raised once all are stopped
             with self._lock:
@@ -112,6 +152,12 @@ class ChildProcesses:
                 procs = list(self._procs)
             for proc in procs:
                 _stop(proc)
+            if self._locality is not None:
+                try:
+                    self._locality.stdin.close()
+                except BrokenPipeError:  # stopped between write and flush
+                    pass
+                self._locality.stdout.close()
 
     # the processes of the run executing in the current thread (set by api._with_deadline
     # in the worker threads)
@@ -162,7 +208,7 @@ def run_java(args, timeout=None):
         _stop(proc)
         raise JavaTimeout("time limit reached")
     except BaseException:
-        # e.g. SystemExit raised by the SIGTERM handler, or func_timeout stopping the thread
+        # e.g. SystemExit raised by the SIGTERM handler
         if proc is not None:
             _stop(proc)
         raise
@@ -173,6 +219,9 @@ def run_java(args, timeout=None):
             if proc.stdout:
                 proc.stdout.close()
     if proc.returncode != 0:
+        if b"java.lang.StackOverflowError" in output or b"Ontology nested too deeply" in output:
+            stage = args[3] if args[0] == "-cp" else os.path.basename(args[0])
+            raise JavaStackOverflow(f"ontology nested too deeply for the bundled Java library ({stage})")
         tail = output.decode("utf-8", "replace")[-2000:]
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(command)}\n{tail}")
     return subprocess.CompletedProcess(command, proc.returncode, output)
@@ -217,26 +266,35 @@ def _tokenize(text):
 def canonical_axiom(text):
     # order-insensitive representation of an axiom in functional syntax: the operands of
     # ObjectUnionOf / ObjectIntersectionOf are sorted, so that the axiom written by the
-    # locality-module jar can be matched with the one we wrote, whatever the operand order
-    tokens = _tokenize(text)
-    pos = 0
-
-    def parse():
-        nonlocal pos
-        tok = tokens[pos]
-        pos += 1
-        if pos < len(tokens) and tokens[pos] == "(":
-            pos += 1
-            args = []
-            while tokens[pos] != ")":
-                args.append(parse())
-            pos += 1
-            if tok in ("ObjectUnionOf", "ObjectIntersectionOf", "EquivalentClasses", "DisjointClasses"):
-                args = sorted(args, key=repr)
-            return (tok, tuple(args))
-        return tok
-
-    return parse()
+    # locality-module jar can be matched with the one we wrote, whatever the operand order.
+    # Keep the parentheses in a flat token key: hashing, comparing and sorting
+    # nested tuples (even repr for the sort key) would themselves recurse.
+    # By induction each child is canonical, so sorting just the commutative
+    # operands identifies exactly the same pairs of axioms as before.
+    stack = [[]]
+    for token in _tokenize(text):
+        if token == "(":
+            stack.append([])
+        elif token == ")":
+            args = stack.pop()
+            name = stack[-1].pop()[0]
+            if name in ("ObjectUnionOf", "ObjectIntersectionOf", "EquivalentClasses", "DisjointClasses"):
+                args.sort()
+            # Reuse the largest child's deque to avoid copying a chain at every level.
+            i = max(range(len(args)), key=lambda j: len(args[j]))
+            key = args[i]
+            for arg in reversed(args[:i]):
+                key.extendleft(reversed(arg))
+            key.extendleft(("(", name))
+            for arg in args[i + 1:]:
+                key.extend(arg)
+            key.append(")")
+            stack[-1].append(key)
+        else:
+            stack[-1].append(deque([token]))
+    if len(stack) != 1 or len(stack[0]) != 1:
+        raise ValueError("malformed locality axiom")
+    return tuple(stack[0][0])
 
 
 class Hypergraph_ont(DirectedHypergraph):
@@ -851,8 +909,12 @@ class Hypergraph_ont(DirectedHypergraph):
 
         if os.path.exists(path_module):
             os.remove(path_module)
-        run_java([LOCALITY_JAR, "--ontology", path_ont, "--sig", path_sig, "--output", path_module],
-                 timeout=remaining(getattr(self, "deadline", None)))
+        args = ["--ontology", path_ont, "--sig", path_sig, "--output", path_module]
+        group = ChildProcesses.current()
+        if group is None:
+            run_java([LOCALITY_JAR] + args, timeout=remaining(getattr(self, "deadline", None)))
+        else:
+            group.locality(args)
 
         # load_locality_module
         Pe_star = set([])

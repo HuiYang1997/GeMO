@@ -4,10 +4,9 @@ import copy
 from .resolution_over_hypergraph import resolution
 from queue import Queue
 from .resolution import subH, _node_key
-from func_timeout import FunctionTimedOut
 from .horn_encoding import horn_encoding
 from .tools import log
-from .hypergraph_ont import OWL_THING, OWL_NOTHING, minimal_sets, _edge_order
+from .hypergraph_ont import ChildProcesses, OWL_THING, OWL_NOTHING, minimal_sets, _edge_order
 import os
 import re
 import time
@@ -47,12 +46,8 @@ class traversalH(resolution):
         # preprocessing: compute all set D whose conjunction are empty
         log("Computing S^r...")
         for r in sorted(rolesInStarModule):
-            try:
-                # pre[r] records its inferences in self.horn_encoding itself (no copies)
-                self.extract_Dr(r, self.horn_encoding, edgesInStarModule)
-            except FunctionTimedOut:
-                # todo: timeout
-                return False
+            # pre[r] records its inferences in self.horn_encoding itself (no copies)
+            self.extract_Dr(r, self.horn_encoding, edgesInStarModule)
             if frozenset() in self.result_conjunctD:
                 # top <= bot: O is inconsistent, and the empty conflict subsumes every other
                 # one (delete_redundant_conjunct keeps it alone)
@@ -187,12 +182,7 @@ class traversalH(resolution):
     def step_A_Res(self):
         log(self.signature_c)
         currentEdges = frozenset(self.sub_H.get_hyperedge_id_set())
-        try:
-            self.sub_H.forget_new(currentEdges, self.signature_c)
-        except FunctionTimedOut:
-            log('time out in A-Res')
-            return False
-            # return -1, 0, l_star, l_conjunct, l_traversal_1, 0, average_size_axiom_star
+        self.sub_H.forget_new(currentEdges, self.signature_c)
         return True
 
     def step_r_Res(self, set_conjunctD):
@@ -220,13 +210,9 @@ class traversalH(resolution):
         for D in self.D2QrD:
             if self.sub_H.has_node(D):
                 self.sub_H.D2QrD[D] = {D2Qr for D2Qr in self.D2QrD[D] if self.sub_H.has_node(D2Qr)}
-        try:
-            if frozenset() not in set_conjunctD:
-                # (with top <= bot, simplify deletes every other clause)
-                self.sub_H.eliminate_roles()
-        except FunctionTimedOut:
-            log('time out in r_Res')
-            return False
+        if frozenset() not in set_conjunctD:
+            # (with top <= bot, simplify deletes every other clause)
+            self.sub_H.eliminate_roles()
 
         # delete the clauses with a role not in the signature, and the added clauses of
         # D_Sigma(O) whose definers are excluded from cl_Sigma(O) (as in renew_subH)
@@ -399,17 +385,16 @@ class traversalH(resolution):
         rolesInStarModule = {self.get_role(n) for n in self.cl_sigma_role_literals if 'E' in n}
         rolesInStarModule -= set(self.signature_r)
 
-        flag_Sr = self.compute_Sr(available_edges_star, rolesInStarModule)
-        if flag_Sr == False:
-            raise GeMoTimeout("time out in computing D_Sigma(O) (role isolation)")
+        self.compute_Sr(available_edges_star, rolesInStarModule)
+        children = ChildProcesses.current()
+        if children is not None:
+            children.finish_locality()
 
         # for each signature, we compute general module over a new sub_H by copying related clauses
         self.renew_subH(available_edges_star)
 
         # doing r_Res step
         edges_after_r_res = self.step_r_Res(self.result_conjunctD)
-        if edges_after_r_res is False:
-            raise GeMoTimeout("time out in computing the role elimination step")
         l_after_r_res = len(edges_after_r_res)
 
         # delete subsumed clauses and the clauses of definers no longer referred to (role
@@ -422,10 +407,8 @@ class traversalH(resolution):
         self.simplify()
 
         # doing A-Res step
-        flag_success = self.step_A_Res()
+        self.step_A_Res()
         log('len edges after r_Res', l_after_r_res)
-        if not flag_success:
-            raise GeMoTimeout("time out in computing the concept elimination step")
 
         self.delete_unreferenced_definers()
 

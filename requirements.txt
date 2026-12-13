@@ -1,2 +1,1 @@
 halp==1.0.0
-func_timeout>=4.3.5

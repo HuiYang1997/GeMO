@@ -40,7 +40,7 @@ public final class ProcessRunner {
     private final Path workingDir;
     private final Map<String, String> extraEnv;
     private final AtomicBoolean cancelled = new AtomicBoolean();
-    private volatile Process process;
+    private Process process;   // guarded by this
     private volatile Thread killer;   // the thread of cancel() that stops the process tree
 
     public ProcessRunner(List<String> command, Path workingDir, Map<String, String> extraEnv) {
@@ -70,10 +70,12 @@ public final class ProcessRunner {
         // same input also takes the same course inside the interpreter)
         pb.environment().putIfAbsent("PYTHONHASHSEED", "0");
         pb.redirectErrorStream(true);
-        Process p = pb.start();
-        process = p;
         if (cancelled.get()) {
-            cancel();
+            return new Result(-1, true, false);
+        }
+        Process p = pb.start();
+        if (!register(p)) {
+            return new Result(p.waitFor(), true, false);
         }
         p.getOutputStream().close();
         Thread pump = pump(p.getInputStream(), listener);
@@ -109,6 +111,20 @@ public final class ProcessRunner {
             throw e;
         }
         return new Result(p.exitValue(), cancelled.get(), timedOut);
+    }
+
+    // Either cancel() sees the process or Cancel won during start() and we
+    // stop the tree here, before any stream setup (which can itself fail).
+    // The UI never waits on the lock for start() or termination.
+    boolean register(Process p) {
+        synchronized (this) {
+            if (!cancelled.get()) {
+                process = p;
+                return true;
+            }
+        }
+        killTree(p);
+        return false;
     }
 
     public synchronized void cancel() {

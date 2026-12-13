@@ -40,8 +40,12 @@ import org.semanticweb.owlapi.model.OWLEquivalentObjectPropertiesAxiom;
 import org.semanticweb.owlapi.model.OWLLiteral;
 import org.semanticweb.owlapi.model.OWLLogicalAxiom;
 import org.semanticweb.owlapi.model.OWLObject;
+import org.semanticweb.owlapi.model.OWLObjectAllValuesFrom;
+import org.semanticweb.owlapi.model.OWLObjectComplementOf;
 import org.semanticweb.owlapi.model.OWLObjectIntersectionOf;
+import org.semanticweb.owlapi.model.OWLObjectSomeValuesFrom;
 import org.semanticweb.owlapi.model.OWLObjectUnionOf;
+import org.semanticweb.owlapi.model.OWLQuantifiedObjectRestriction;
 import org.semanticweb.owlapi.model.OWLSameIndividualAxiom;
 import org.semanticweb.owlapi.model.OWLClass;
 import org.semanticweb.owlapi.model.OWLDataFactory;
@@ -113,9 +117,39 @@ import org.semanticweb.owlapi.vocab.OWL2Datatype;
  * snapshot) undone on the OWL objects, to OUT (OWL functional syntax), and the number of its
  * logical axioms to OUT.count.
  */
-public class GemoTools {
+public class GemoTools extends GemoPaths {
+
+    /**
+     * Run with locality-module.jar (its own OWL API), without Ont2clauses.jar.
+     * Invoke the very same public main on each request. The caller rewrites the
+     * signature and removes the old output before sending a byte, and reads the
+     * module only after main returns. Thus neither the signatures nor the
+     * modules are combined, and the same edges and proofs feed gm, gm* and dm.
+     */
+    public static class Locality extends GemoPaths {
+        public static void main(String[] args) throws Exception {
+            // Look it up at runtime so GemoTools still builds against Ont2clauses.jar alone.
+            java.lang.reflect.Method extract = Class.forName("org.semanticweb.HermiT.examples.LocalityModule")
+                    .getMethod("main", String[].class);
+            for (int i = 1; i < args.length; i += 2) args[i] = pathArg(args[i]).getPath();
+            while (System.in.read() != -1) {
+                extract.invoke(null, (Object) args);
+                System.out.println("GEMO_LOCALITY_DONE");
+                System.out.flush();
+            }
+        }
+    }
 
     public static void main(String[] args) throws Exception {
+        try {
+            run(args);
+        } catch (StackOverflowError e) {
+            System.err.println("Ontology nested too deeply for the bundled OWL API (" + args[0] + ")");
+            System.exit(1);
+        }
+    }
+
+    static void run(String[] args) throws Exception {
         if ((args.length == 4 || args.length == 5 && args[4].equals("check")) && args[0].equals("snapshot")) {
             snapshot(pathArg(args[1]), pathArg(args[2]), pathArg(args[3]), args.length == 5);
         } else if (args.length == 3 && args[0].equals("split-normalise")) {
@@ -326,18 +360,60 @@ public class GemoTools {
             }
         }
 
-        @Override public void visit(OWLObjectIntersectionOf x) {
-            if (!twice("ObjectIntersectionOf", x, x.getOperandsAsList())) super.visit(x);
+        // Same functional syntax in operand order, with a singleton junction's
+        // operand repeated as in twice(). Keep the pending operands and closing
+        // parentheses on the heap instead of recursing through accept/visit.
+        private void expression(OWLObject root) {
+            java.util.Deque<Object> stack = new java.util.ArrayDeque<>();
+            stack.push(root);
+            try {
+                while (!stack.isEmpty()) {
+                    Object x = stack.pop();
+                    if (x instanceof String) {
+                        w.write((String) x);
+                    } else if (x instanceof OWLObjectSomeValuesFrom || x instanceof OWLObjectAllValuesFrom) {
+                        OWLQuantifiedObjectRestriction q = (OWLQuantifiedObjectRestriction) x;
+                        w.write(q.getClassExpressionType().getName() + "(");
+                        q.getProperty().accept(this);
+                        w.write(" ");
+                        stack.push(")");
+                        stack.push(q.getFiller());
+                    } else if (x instanceof OWLObjectComplementOf) {
+                        w.write("ObjectComplementOf(");
+                        stack.push(")");
+                        stack.push(((OWLObjectComplementOf) x).getOperand());
+                    } else if (x instanceof OWLObjectIntersectionOf || x instanceof OWLObjectUnionOf
+                            || x instanceof OWLDataIntersectionOf || x instanceof OWLDataUnionOf) {
+                        String name = x instanceof OWLClassExpression
+                                ? ((OWLClassExpression) x).getClassExpressionType().getName()
+                                : x instanceof OWLDataIntersectionOf ? "DataIntersectionOf" : "DataUnionOf";
+                        w.write(name + "(");
+                        List<?> args = ((org.semanticweb.owlapi.model.HasOperands<?>) x).getOperandsAsList();
+                        stack.push(")");
+                        if (args.size() == 1) {
+                            stack.push(args.get(0));
+                            stack.push(" ");
+                        }
+                        for (int i = args.size() - 1; i >= 0; i--) {
+                            stack.push(args.get(i));
+                            if (i > 0) stack.push(" ");
+                        }
+                    } else {
+                        ((OWLObject) x).accept(this);
+                    }
+                }
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
         }
-        @Override public void visit(OWLObjectUnionOf x) {
-            if (!twice("ObjectUnionOf", x, x.getOperandsAsList())) super.visit(x);
-        }
-        @Override public void visit(OWLDataIntersectionOf x) {
-            if (!twice("DataIntersectionOf", x, x.getOperandsAsList())) super.visit(x);
-        }
-        @Override public void visit(OWLDataUnionOf x) {
-            if (!twice("DataUnionOf", x, x.getOperandsAsList())) super.visit(x);
-        }
+
+        @Override public void visit(OWLObjectSomeValuesFrom x) { expression(x); }
+        @Override public void visit(OWLObjectAllValuesFrom x) { expression(x); }
+        @Override public void visit(OWLObjectComplementOf x) { expression(x); }
+        @Override public void visit(OWLObjectIntersectionOf x) { expression(x); }
+        @Override public void visit(OWLObjectUnionOf x) { expression(x); }
+        @Override public void visit(OWLDataIntersectionOf x) { expression(x); }
+        @Override public void visit(OWLDataUnionOf x) { expression(x); }
         @Override public void visit(OWLEquivalentClassesAxiom x) {
             if (!twice("EquivalentClasses", x, x.getOperandsAsList())) super.visit(x);
         }
@@ -419,47 +495,6 @@ public class GemoTools {
         public void close() throws java.io.IOException {
             w.close();
         }
-    }
-
-    /**
-     * A path argument: GeMo passes paths as hex-encoded bytes (UTF-8), because the JVM decodes
-     * its command line with the platform encoding (sun.jnu.encoding) and replaces undecodable
-     * bytes, so that a path given as such could name another file. The path is accepted only if
-     * java.io.File will use exactly these bytes for it (it encodes names with that same platform
-     * encoding).
-     */
-    static File pathArg(String hexBytes) {
-        byte[] bytes = unhexBytes(hexBytes);
-        String path;
-        try {
-            path = StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
-        } catch (java.nio.charset.CharacterCodingException e) {
-            throw new IllegalArgumentException("the file name is not UTF-8: " + hexBytes);
-        }
-        if (!System.getProperty("os.name", "").startsWith("Windows")) {   // (Windows: UTF-16 names)
-            java.nio.charset.Charset jnu;
-            try {
-                jnu = java.nio.charset.Charset.forName(System.getProperty("sun.jnu.encoding"));
-            } catch (RuntimeException e) {
-                jnu = null;
-            }
-            if (path.chars().anyMatch(c -> c >= 128) && (jnu == null || !jnu.newEncoder().canEncode(path)
-                    || !java.util.Arrays.equals(path.getBytes(jnu), bytes))) {
-                throw new IllegalArgumentException("Java cannot open the file " + path + " in this locale (file names are encoded in "
-                        + System.getProperty("sun.jnu.encoding") + "); use a UTF-8 locale or rename the file");
-            }
-        }
-        return new File(path);
-    }
-
-    static byte[] unhexBytes(String h) {
-        byte[] b = new byte[h.length() / 2];
-        for (int i = 0; i < b.length; i++) {
-            b[i] = (byte) Integer.parseInt(h.substring(2 * i, 2 * i + 2), 16);
-        }
-        return b;
     }
 
     /** "dev TAB inode" of an existing file (following symbolic links), null if not available. */
@@ -1123,5 +1158,49 @@ public class GemoTools {
         try (Lines w = new Lines(new File(out.getPath() + ".count"))) {
             w.println(module.getLogicalAxiomCount());
         }
+    }
+}
+
+// Both entry points check paths, without loading classes from the other version of the OWL API.
+class GemoPaths {
+    /**
+     * A path argument: GeMo passes paths as hex-encoded bytes (UTF-8), because the JVM decodes
+     * its command line with the platform encoding (sun.jnu.encoding) and replaces undecodable
+     * bytes, so that a path given as such could name another file. The path is accepted only if
+     * java.io.File will use exactly these bytes for it (it encodes names with that same platform
+     * encoding).
+     */
+    static File pathArg(String hexBytes) {
+        byte[] bytes = unhexBytes(hexBytes);
+        String path;
+        try {
+            path = StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            throw new IllegalArgumentException("the file name is not UTF-8: " + hexBytes);
+        }
+        if (!System.getProperty("os.name", "").startsWith("Windows")) {   // (Windows: UTF-16 names)
+            java.nio.charset.Charset jnu;
+            try {
+                jnu = java.nio.charset.Charset.forName(System.getProperty("sun.jnu.encoding"));
+            } catch (RuntimeException e) {
+                jnu = null;
+            }
+            if (path.chars().anyMatch(c -> c >= 128) && (jnu == null || !jnu.newEncoder().canEncode(path)
+                    || !java.util.Arrays.equals(path.getBytes(jnu), bytes))) {
+                throw new IllegalArgumentException("Java cannot open the file " + path + " in this locale (file names are encoded in "
+                        + System.getProperty("sun.jnu.encoding") + "); use a UTF-8 locale or rename the file");
+            }
+        }
+        return new File(path);
+    }
+
+    static byte[] unhexBytes(String h) {
+        byte[] b = new byte[h.length() / 2];
+        for (int i = 0; i < b.length; i++) {
+            b[i] = (byte) Integer.parseInt(h.substring(2 * i, 2 * i + 2), 16);
+        }
+        return b;
     }
 }

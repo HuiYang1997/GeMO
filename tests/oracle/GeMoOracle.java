@@ -59,6 +59,15 @@ public class GeMoOracle {
     }
 
     public static void main(String[] args) throws Exception {
+        try {
+            run(args);
+        } catch (StackOverflowError e) {
+            System.err.println("Ontology nested too deeply for the bundled OWL API or reasoner");
+            System.exit(1);
+        }
+    }
+
+    static void run(String[] args) throws Exception {
         String ontPath = args[0], resPath = args[1], sigPath = args[2];
         boolean subset = args.length > 3 && args[3].equals("--subset");
 
@@ -409,6 +418,9 @@ public class GeMoOracle {
      * Two different axioms can become equal by this, so the normalised axioms of a document
      * are kept as a list, and each axiom of ONTOLOGY is matched by at most one of RESULT (see
      * AnonMatcher.distinct).
+     * Limitation: an explicit user annotation of exactly this form also loses its time.
+     * The OWL API exposes the repaired axiom without its origin. Even a parser hook on
+     * RESULT would see an ordinary explicit annotation for a repair written out by GeMo.
      */
     static final class Normaliser {
         final OWLDataFactory df;
@@ -524,6 +536,10 @@ public class GeMoOracle {
         private final Map<OWLAxiom, List<OWLAnonymousIndividual>> anonCache = new HashMap<>();
         private final Map<List<Object>, OWLAxiom> contextCache = new HashMap<>();
         private final OWLAnonymousIndividual placeholder, other;
+        // Depth-first continuations in place of recursive calls. Resume the same
+        // iterator after undoing each choice, preserving the order and NODE_LIMIT
+        // of the search, even on a long chain of anonymous individuals.
+        private final Deque<Runnable> steps = new ArrayDeque<>();
 
         AnonMatcher(OWLOntologyManager man, List<OWLAxiom> res, List<OWLAxiom> o, boolean distinct) {
             this.man = man;
@@ -576,13 +592,8 @@ public class GeMoOracle {
             best = items.size() + 1;
             matched = new boolean[items.size()];
             bestMatched = new boolean[items.size()];
-            Thread t = new Thread(null, () -> search(0, 0), "anon-matcher", 1L << 28);  // deep recursion
-            t.start();
-            try {
-                t.join();
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
-            }
+            search(0, 0);
+            while (!steps.isEmpty()) steps.pop().run();
             for (int i = 0; i < items.size(); i++)
                 if (!bestMatched[i]) unmatched.add(items.get(i));
         }
@@ -609,9 +620,15 @@ public class GeMoOracle {
                 return;
             }
             if (cost + lowerBound(i, Collections.emptySet(), Collections.emptySet(), -1) >= best) return;
+            candidates(i, cost, cands.get(i).iterator());
+        }
+
+        private void candidates(int i, int cost, Iterator<Integer> choices) {
+            if (best == 0 || aborted) return;
             OWLAxiom ax = items.get(i);
             List<OWLAnonymousIndividual> mine = anons(ax);
-            for (int ci : cands.get(i)) {
+            while (choices.hasNext()) {
+                int ci = choices.next();
                 if (distinct && used[ci]) continue;
                 OWLAxiom cand = oList.get(ci);
                 List<OWLAnonymousIndividual> theirs = anons(cand);
@@ -634,10 +651,11 @@ public class GeMoOracle {
                 for (OWLAnonymousIndividual a : mine)
                     if (fwd.containsKey(a) && !context(ax, a).equals(context(cand, fwd.get(a)))) ok = false;
                 if (!ok || !sameContexts(ax, mine, cand, theirs, new HashSet<>(free), new HashSet<>(targets))) continue;
+                steps.push(() -> candidates(i, cost, choices));
                 mappings(i, cost, ax, ci, free, targets, 0);
-                if (best == 0 || aborted) return;
+                return;
             }
-            search(i + 1, cost + 1);  // leave ax unmatched
+            steps.push(() -> search(i + 1, cost + 1));  // leave ax unmatched
         }
 
         /**
@@ -657,26 +675,43 @@ public class GeMoOracle {
                 if (!new AnonRenamer(man, fwd::get).duplicateObject(ax).equals(cand)) return;
                 matched[i] = true;
                 if (distinct) used[ci] = true;
-                search(i + 1, cost);
-                matched[i] = false;
-                if (distinct) used[ci] = false;
+                steps.push(() -> {
+                    matched[i] = false;
+                    if (distinct) used[ci] = false;
+                });
+                steps.push(() -> search(i + 1, cost));
                 return;
             }
             Set<OWLAnonymousIndividual> pending = new HashSet<>(free.subList(k, free.size())), open = new HashSet<>();
             for (OWLAnonymousIndividual b : targets) if (!bwd.containsKey(b)) open.add(b);
             if (cost + lowerBound(i + 1, pending, open, ci) >= best) return;
+            tryTargets(i, cost, ax, ci, free, targets, k, targets.iterator());
+        }
+
+        private void tryTargets(int i, int cost, OWLAxiom ax, int ci, List<OWLAnonymousIndividual> free,
+                                List<OWLAnonymousIndividual> targets, int k, Iterator<OWLAnonymousIndividual> choices) {
+            if (best == 0 || aborted) return;
+            OWLAxiom cand = oList.get(ci);
             OWLAnonymousIndividual a = free.get(k);
-            for (OWLAnonymousIndividual b : targets) {
+            while (choices.hasNext()) {
+                OWLAnonymousIndividual b = choices.next();
                 if (bwd.containsKey(b) || !context(ax, a).equals(context(cand, b))) continue;
                 if (tick()) return;
                 fwd.put(a, b);
                 bwd.put(b, a);
                 OWLAxiom left = new AnonRenamer(man, x -> fwd.containsKey(x) ? fwd.get(x) : other).duplicateObject(ax);
                 OWLAxiom right = new AnonRenamer(man, y -> bwd.containsKey(y) ? y : other).duplicateObject(cand);
-                if (left.equals(right)) mappings(i, cost, ax, ci, free, targets, k + 1);
+                if (left.equals(right)) {
+                    steps.push(() -> {
+                        fwd.remove(a);
+                        bwd.remove(b);
+                        tryTargets(i, cost, ax, ci, free, targets, k, choices);
+                    });
+                    steps.push(() -> mappings(i, cost, ax, ci, free, targets, k + 1));
+                    return;
+                }
                 fwd.remove(a);
                 bwd.remove(b);
-                if (best == 0 || aborted) return;
             }
         }
 

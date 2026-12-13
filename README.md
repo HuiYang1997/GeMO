@@ -26,7 +26,7 @@ Docker image [`yh1997/demo_gemo`](https://hub.docker.com/r/yh1997/demo_gemo)
 
 ## Requirements
 
-* Python ≥ 3.7 with `halp==1.0.0` and `func_timeout` (`pip install -r requirements.txt`)
+* Python ≥ 3.7 with `halp==1.0.0` (`pip install -r requirements.txt`)
 * Java ≥ 8 on the `PATH` (the bundled jars normalise the ontology and extract locality modules)
 
 ## Installation
@@ -187,6 +187,9 @@ python -m pytest tests                                    # examples of the pape
 
 The suite checks every result with `tests/oracle/GeMoOracle.java`: soundness (O ⊨ result, by
 HermiT) and preservation of Σ-entailments (sampled Σ-axioms and LETHE's uniform interpolant).
+For the dm subset check, the oracle ignores the time in the OWL API repair comment described
+above. A user comment of exactly the same form on the same kind of axiom is indistinguishable
+after parsing, so the oracle can miss a difference confined to that time.
 
 ## Citation
 

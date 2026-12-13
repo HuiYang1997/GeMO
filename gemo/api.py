@@ -9,12 +9,15 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from .hypergraph_ont import CLAUSES_JAR, ChildProcesses, JavaTimeout, _Launching, remaining, run_java
+from .hypergraph_ont import (CLAUSES_JAR, ChildProcesses, JavaStackOverflow, JavaTimeout, _Launching,
+                             remaining, run_java)
 from .tools import LOGGER
 
 
@@ -264,8 +267,8 @@ def _capture(path, identity, directory, name):
     return copy
 
 
-# the largest time limit (seconds, about 11.5 days): every wait of the run (poll, the threads
-# of func_timeout, subprocess) must be able to take it (larger ones overflowed, e.g. 1e308 in
+# the largest time limit (seconds, about 11.5 days): every wait of the run (poll, thread
+# joins, subprocess) must be able to take it (larger ones overflowed, e.g. 1e308 in
 # milliseconds); 0 means no limit
 MAX_TIMEOUT = 1e6
 
@@ -337,8 +340,8 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
     try:
         deadline = None if not timeout else start + timeout
 
-        def timed(fn):
-            return _with_deadline(fn, deadline, children)
+        def timed(fn, *, read_only=False):
+            return _with_deadline(fn, deadline, children, read_only=read_only)
 
         if own_workspace:
             run_dir = tempfile.mkdtemp(prefix="gemo-run-")
@@ -372,7 +375,7 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         h.trace_deductive_module = deductive_module
         aliases = {typed_name: alias for alias, typed_name in snapshot.aliases.items()}
         result.ignored_signature_names = timed(lambda: h.load_signature(
-            signature_copy, snapshot.classes, snapshot.roles, aliases))
+            signature_copy, snapshot.classes, snapshot.roles, aliases), read_only=True)
 
         p_star = os.path.join(run_dir, "gmStar.owl")
         p_gm = os.path.join(run_dir, "gm.owl") if general_module else None
@@ -393,6 +396,9 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         return result
     except (GeMoTimeout, JavaTimeout) as e:
         result.status, result.message = "timeout", str(e) or "time limit reached"
+        return result
+    except JavaStackOverflow as e:
+        result.status, result.message = "error", str(e)
         return result
     except Exception as e:  # reported to the caller in the result
         LOGGER.debug("GeMo failed", exc_info=True)
@@ -428,28 +434,65 @@ def _read(path):
         return f.read()
 
 
-def _with_deadline(fn, deadline, children=None):
-    """Run fn; turn func_timeout timeouts and an exceeded overall deadline into GeMoTimeout.
-    The Java processes that fn starts (in func_timeout's worker thread) belong to children."""
-    from func_timeout import FunctionTimedOut, func_timeout
-    from .pipeline import GeMoTimeout
+def _with_deadline(fn, deadline, children, *, read_only=False):
+    """Stop at a computation boundary, never by injecting an exception into a thread.
 
-    def run():
-        previous = ChildProcesses.set_current(children)
-        try:
-            return fn()
-        finally:
-            ChildProcesses.set_current(previous)
+    The timed worker checks for cancellation on entry to graph operations (also
+    generator iterations in the resolution loops). Only call events, only in
+    the worker: never interrupt subprocess creation, registration, I/O or
+    cleanup. The caller stops the JVMs under the launch lock and waits for
+    every writer before removing the workspace. A stalled signature reader
+    can only read the private copy and set fields on a discarded graph.
+    """
+    from .pipeline import GeMoTimeout
+    from .hypergraph_ont import Hypergraph_ont, ExprTable
 
     if deadline is None:
+        return fn()
+    if remaining(deadline) <= 0:
+        raise GeMoTimeout("time limit reached")
+
+    done = threading.Event()
+    cancelled = False
+    result, errors = [], []
+
+    def checkpoint(frame, event, arg):
+        # Returning None requests no per-line events. In particular, do not
+        # raise in ChildProcesses or _Launching, even after the deadline.
+        if cancelled:
+            module = frame.f_globals.get("__name__")
+            if module in ("gemo.pipeline", "gemo.resolution", "gemo.resolution_over_hypergraph",
+                          "gemo.horn_encoding", "gemo.deductive") or (
+                    module == "gemo.hypergraph_ont" and isinstance(frame.f_locals.get("self"),
+                                                                  (Hypergraph_ont, ExprTable))):
+                raise GeMoTimeout("time limit reached")
+
+    def run():
+        ChildProcesses.set_current(children)
         try:
-            return run()
-        except FunctionTimedOut as e:
-            raise GeMoTimeout(str(e))
-    remaining = deadline - time.time()
-    if remaining <= 0:
-        raise GeMoTimeout("time limit reached")
+            sys.settrace(checkpoint)
+            result.append(fn())
+        except BaseException as e:
+            errors.append(e)
+        finally:
+            sys.settrace(None)
+            done.set()
+
+    worker = threading.Thread(target=run, daemon=True)
     try:
-        return func_timeout(remaining, run)
-    except FunctionTimedOut:
-        raise GeMoTimeout("time limit reached")
+        with _Launching():
+            worker.start()
+        # An interrupted Thread.join can mark a still running thread stopped.
+        # Wait on a separate event until SIGTERM is deferred for cleanup.
+        if not done.wait(remaining(deadline)) or remaining(deadline) <= 0:
+            raise GeMoTimeout("time limit reached")
+    finally:
+        with _Launching():
+            if worker.ident is not None and not done.is_set():
+                cancelled = True
+                children.terminate()
+                if not read_only:
+                    worker.join()
+    if errors:
+        raise errors[0]
+    return result[0]

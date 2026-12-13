@@ -491,7 +491,7 @@ class GemoJobTest {
     /**
      * End-to-end run of the real GeMo on Example 8 of the paper. Enabled when the system property
      * or environment variable GEMO_E2E_PYTHON names a Python interpreter that has GeMo's
-     * dependencies (halp, func_timeout); the GeMo checkout is the parent of this project.
+     * dependency (halp); the GeMo checkout is the parent of this project.
      */
     @Test
     void realGemoOnPaperExample8(@TempDir Path dir) throws Exception {

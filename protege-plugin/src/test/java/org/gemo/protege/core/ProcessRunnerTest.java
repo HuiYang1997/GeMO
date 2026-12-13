@@ -1,5 +1,6 @@
 package org.gemo.protege.core;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -9,13 +10,58 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** io-api-plugin#15 (round 5): cancellation must also stop children started during termination. */
 class ProcessRunnerTest {
+
+    @Test
+    void cancelWhilePreparingLaunch(@TempDir Path dir) throws Exception {
+        assumeTrue(Files.isExecutable(Path.of("/bin/sh")));
+        // ProcessBuilder copies the environment between the initial check and start().
+        class CancelOnCopy extends HashMap<String, String> {
+            ProcessRunner runner;
+            @Override public Set<Map.Entry<String, String>> entrySet() {
+                runner.cancel();
+                return super.entrySet();
+            }
+        }
+        CancelOnCopy env = new CancelOnCopy();
+        env.put("X", "Y");
+        env.runner = new ProcessRunner(Arrays.asList("/bin/sh", "-c", "echo started > marker"), dir, env);
+        ProcessRunner.Result r = env.runner.run(line -> { }, 10);
+        assertTrue(r.cancelled);
+        assertEquals(-1, r.exitCode);
+        assertFalse(Files.exists(dir.resolve("marker")));
+    }
+
+    @Test
+    void cancelDuringStartStopsNewTree(@TempDir Path dir) throws Exception {
+        assumeTrue(Files.isExecutable(Path.of("/bin/sh")));
+        List<String> cmd = Arrays.asList("/bin/sh", "-c", "sleep 30 & echo $!; wait");
+        ProcessRunner runner = new ProcessRunner(cmd, dir, null);
+        // Force the ordering where Cancel runs before start() returns the process.
+        runner.cancel();
+        Process p = new ProcessBuilder(cmd).start();
+        try (java.io.BufferedReader lines = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
+            long pid = Long.parseLong(lines.readLine());
+            try {
+                assertFalse(runner.register(p));
+                assertFalse(p.isAlive());
+                assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
+            } finally {
+                ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+            }
+        } finally {
+            p.destroyForcibly();
+        }
+    }
 
     @Test
     void cancellationStopsChildrenStartedWhileTheTreeIsStopped(@TempDir Path dir) throws Exception {
