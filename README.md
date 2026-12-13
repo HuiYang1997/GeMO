@@ -63,7 +63,9 @@ removed at the end), `-v` (algorithm trace on stderr). Exit code: 0 ok, 3 time-o
 
 **Ontology**: any format the OWL API reads (functional syntax, RDF/XML, OWL/XML, ...).
 The ALC part of the TBox is used (role hierarchies, number restrictions, ABox assertions etc.
-are ignored by the normaliser).
+are ignored by the normaliser). It is read at the path as given (made absolute, symbolic links
+not resolved), so relative imports and IRIs of the document (RDF/XML without `xml:base`) resolve
+against that path, as for any other OWL API reader of it, not against the file a link leads to.
 
 **Signature file**: the first line holds the concept names, the second line the role names, as
 full IRIs separated by spaces (`<...>` brackets are optional). The two lines are typed strictly:
@@ -99,9 +101,12 @@ missing file, a time-out before the input was read, a signal, an error), they ar
 unless that file is empty (it was when the run started and still is: `2>log`): e.g. `2>>log`
 with a non-empty log then gets nothing (the exit code and the summary still tell what happened).
 GeMo's log messages go only through these diagnostics (logging handlers of a program that calls
-`gemo.cli.main` are not used for them during the call). Diagnostics never delay the run: with a
+`gemo.cli.main` are not used for them during the call; concurrent calls of `gemo.cli.main` in
+one process run one at a time). Diagnostics never delay the run: with a
 time limit, those that a pipe or terminal does not take in time (or beyond 4 MiB queued) are
-dropped. The results are written in three steps: every destination is opened and checked; an
+dropped. The results are written in three steps: every destination is opened and checked (a
+named pipe is opened only when its turn comes, after the files: the pipes are opened, written
+and closed one after the other, so that one reader can read them in turn); an
 output that did not exist when the run started (for a dangling symbolic link: the file it names,
 whose directory must exist) is written to a private temporary file next to it (`.gemo-*.tmp`),
 an existing destination in place; only once all results are written, before the time limit, are
@@ -130,11 +135,17 @@ it copies, declarations included (a declaration that it does not reproduce is le
 copy of the input that GeMo works on must reproduce the logical content of every logical axiom
 of the input, otherwise the run fails.
 
-**Reproducibility.** The command line gives byte-identical results on every run of the same
-input: on POSIX it re-executes itself with `PYTHONHASHSEED=0` when that variable is not set
-(Python's per-process string-hash randomisation decides which of several equally cheap proofs
-dm uses), and the snapshot is written in a fixed axiom order. On Windows set `PYTHONHASHSEED`
-yourself (the Protégé plugin does); the Python API uses the interpreter's seed.
+**Reproducibility.** The results do not depend on Python's string-hash seed (`PYTHONHASHSEED`)
+or on the order of the axioms in the input: the algorithm chooses between equally cheap proofs in
+a fixed order, and the snapshot of the input is written in a fixed axiom order, so repeated runs
+on the same input give byte-identical gm*, gm and dm (command line, Python API and plugin
+alike), with two exceptions. The clause-subsumption step after the forgetting is an optimisation
+with a time budget (10 seconds): a run in which it is used up (a very large clause set, a heavily
+loaded machine) keeps more clauses, and dm may then rest on other, equally correct, proofs. And
+when the OWL API repairs an axiom while parsing (e.g. `DisjointClasses(A A)`, read as
+`DisjointClasses(A owl:Thing)`), it annotates the repaired axiom with a comment that contains the
+time of parsing; dm copies such an axiom as the OWL API read it, with that annotation, so its
+time stamp differs between runs.
 
 ### Python API
 

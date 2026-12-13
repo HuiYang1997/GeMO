@@ -34,7 +34,13 @@ import uk.ac.man.cs.lethe.forgetting.AlchTBoxForgetter;
  *                       compared: a RESULT that splits one shared blank node of ONTOLOGY in two,
  *                       or merges two, is not a subset;
  *   (4) sampled:        RESULT |= every small Sigma-axiom C <= D of a sample that ONTOLOGY
- *                       entails.
+ *                       entails;
+ *   (5) Sigma-axioms:   RESULT |= every ALC concept axiom (SubClassOf, EquivalentClasses,
+ *                       DisjointClasses) of the imports closure of ONTOLOGY whose names are all
+ *                       in the typed signature (sigma_axioms_missing, of sigma_axioms_checked).
+ * A Sigma-axiom of LETHE's interpolant that RESULT does not entail (missing, unreliable: LETHE
+ * may be wrong) is checked against ONTOLOGY: an ALC concept axiom that ONTOLOGY entails is a
+ * confirmed loss (missing_confirmed); one whose check fails is missing_unresolved.
  * RESULT stands for its imports closure. Prints one JSON object on the last line of stdout.
  */
 public class GeMoOracle {
@@ -170,6 +176,23 @@ public class GeMoOracle {
             return;
         }
 
+        // (5) every ALC Sigma-axiom of ONTOLOGY itself (imports included) must be entailed by
+        //     RESULT: the sample (4) holds only axioms with few names, and cannot see the loss
+        //     of e.g. A and B and C SubClassOf D (audit round 8)
+        {
+            OWLReasoner rM5 = new ReasonerFactory().createReasoner(res);
+            Set<OWLAxiom> seen = new HashSet<>();
+            for (OWLLogicalAxiom ax0 : ont.getLogicalAxioms(Imports.INCLUDED)) {
+                OWLAxiom ax = ax0.getAxiomWithoutAnnotations();
+                if (!seen.add(ax) || !alcSigmaAxiom(ax, sigConcepts, sigRoles)) continue;
+                sigmaAxiomsChecked++;
+                if (!rM5.isEntailed(ax)) {
+                    sigmaAxiomsMissing++;
+                    if (problems.size() < 10) problems.add("SIGMA_AXIOM_OF_O_LOST: " + ax);
+                }
+            }
+        }
+
         // (4) independent sampled check: small Sigma-axioms C <= D over Sigma-concepts; every one
         //     entailed by ONTOLOGY must be entailed by RESULT. The candidate expressions are
         //     generated lazily from their index (the full pool has ~8*m*n^2 elements for n
@@ -281,6 +304,17 @@ public class GeMoOracle {
                     if (!rM.isEntailed(ax)) {
                         missing++;
                         if (problems.size() < 10) problems.add("SIGMA_ENTAILMENT_LOST: " + ax);
+                        // LETHE's evidence, checked: a loss if ONTOLOGY entails this ALC Sigma-axiom
+                        OWLAxiom plain = ax.getAxiomWithoutAnnotations();
+                        if (!alcSigmaAxiom(plain, sigConcepts, sigRoles)) continue;
+                        try {
+                            if (rO.isEntailed(plain)) {
+                                missingConfirmed++;
+                                if (problems.size() < 10) problems.add("SIGMA_ENTAILMENT_LOST_CONFIRMED: " + plain);
+                            }
+                        } catch (RuntimeException e) {
+                            missingUnresolved++;
+                        }
                     }
                 }
             }
@@ -294,6 +328,35 @@ public class GeMoOracle {
 
         emit(unsound, missing, sampledMissing, sampledChecked, uiStatus, uiSize,
              resAxioms.size(), problems);
+    }
+
+    static int sigmaAxiomsMissing = 0, sigmaAxiomsChecked = 0, missingConfirmed = 0, missingUnresolved = 0;
+
+    static final Set<ClassExpressionType> ALC_TYPES = EnumSet.of(ClassExpressionType.OWL_CLASS,
+            ClassExpressionType.OBJECT_INTERSECTION_OF, ClassExpressionType.OBJECT_UNION_OF,
+            ClassExpressionType.OBJECT_COMPLEMENT_OF, ClassExpressionType.OBJECT_SOME_VALUES_FROM,
+            ClassExpressionType.OBJECT_ALL_VALUES_FROM);
+
+    /** Whether ax is an ALC concept axiom (SubClassOf, EquivalentClasses, DisjointClasses of
+     *  ALC class expressions over named roles) whose class and role names (other than
+     *  owl:Thing and owl:Nothing) are all in the typed signature. */
+    static boolean alcSigmaAxiom(OWLAxiom ax, Set<String> sigConcepts, Set<String> sigRoles) {
+        AxiomType<?> t = ax.getAxiomType();
+        if (t != AxiomType.SUBCLASS_OF && t != AxiomType.EQUIVALENT_CLASSES && t != AxiomType.DISJOINT_CLASSES)
+            return false;
+        if (!ax.getIndividualsInSignature().isEmpty() || !ax.getDataPropertiesInSignature().isEmpty()
+                || !ax.getAnonymousIndividuals().isEmpty() || !ax.getDatatypesInSignature().isEmpty())
+            return false;
+        for (OWLClassExpression c : ax.getNestedClassExpressions()) {
+            if (!ALC_TYPES.contains(c.getClassExpressionType())) return false;
+            if (c instanceof OWLQuantifiedObjectRestriction
+                    && ((OWLQuantifiedObjectRestriction) c).getProperty().isAnonymous()) return false;
+        }
+        for (OWLClass c : ax.getClassesInSignature())
+            if (!c.isOWLThing() && !c.isOWLNothing() && !sigConcepts.contains(c.getIRI().toString())) return false;
+        for (OWLObjectProperty r : ax.getObjectPropertiesInSignature())
+            if (!sigRoles.contains(r.getIRI().toString())) return false;
+        return true;
     }
 
     static final long SAMPLE_BUDGET = 4000;
@@ -824,7 +887,11 @@ public class GeMoOracle {
         sb.append("{\"unsound\":").append(unsound)
           .append(",\"missing\":").append(missing)
           .append(",\"sampled_missing\":").append(sampledMissing)
-          .append(",\"sampled_checked\":").append(sampledChecked);
+          .append(",\"sampled_checked\":").append(sampledChecked)
+          .append(",\"sigma_axioms_missing\":").append(sigmaAxiomsMissing)
+          .append(",\"sigma_axioms_checked\":").append(sigmaAxiomsChecked)
+          .append(",\"missing_confirmed\":").append(missingConfirmed)
+          .append(",\"missing_unresolved\":").append(missingUnresolved);
         subsetFields.accept(sb);
         sb.append(",\"ui_status\":\"").append(esc(uiStatus)).append("\"")
           .append(",\"ui_size\":").append(uiSize)

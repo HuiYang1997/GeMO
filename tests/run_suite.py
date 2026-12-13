@@ -9,13 +9,15 @@ oracle tests/oracle/GeMoOracle.java (compiled on first use):
   * gm*  : O |= gm* (sound) and gm* |= every sampled Sigma-entailment of O and LETHE's UI;
   * gm   : with --gm, the same checks for gm (--general-module);
   * dm   : with --dm, dm subset of O (its logical axioms, and also all of its axioms, exactly,
-           declarations and annotation axioms included), and the same entailment checks.
+           declarations and annotation axioms included), and the same entailment checks;
+  * each result must entail every ALC Sigma-axiom of O itself (imports included).
 A case fails if GeMo crashes/times out or the oracle reports unsound / lost entailments.
 GeMo is always run from this checkout (whatever the caller's working directory); the
 directory of the gemo package that was run is printed and stored in every --out record.
 (The LETHE uniform interpolant bundled in Ont2clauses.jar is sometimes incomplete itself,
-so 'missing' is reported but only 'unsound' and 'sampled_missing' are counted as failures
-unless --strict is given. A LETHE check that did not complete -- ui_status ui_timeout,
+so 'missing' is reported but counted as a failure only with --strict, or, in every mode, for
+an axiom of LETHE's that the oracle confirms O to entail (missing_confirmed; one it could not
+check, missing_unresolved, makes the case "INCONCLUSIVE ..."). A LETHE check that did not complete -- ui_status ui_timeout,
 ui_error:* or ui_has_fresh_names -- is counted as "LETHE inconclusive" in the totals; with
 --strict such a case is not a pass: its status is "INCONCLUSIVE ...". So is a dm whose
 subset check the oracle could not decide: subset_search_incomplete with a positive count.)
@@ -205,10 +207,20 @@ def run_case(owl, args, classes):
         if "oracle_error" in r:
             bad.append(f"{k}:oracle_error")
             continue
+        fields = ("unsound", "sampled_missing", "sigma_axioms_missing", "missing_confirmed", "missing_unresolved")
+        if not all(isinstance(r.get(f), int) for f in fields):   # (an oracle without these checks)
+            bad.append(f"{k}:oracle_error")
+            continue
         if r["unsound"]:
             bad.append(f"{k}:unsound")
         if r["sampled_missing"]:
             bad.append(f"{k}:sampled_missing")
+        if r["sigma_axioms_missing"]:
+            bad.append(f"{k}:sigma_axiom_missing")
+        if r["missing_confirmed"]:
+            bad.append(f"{k}:lethe_missing_confirmed")
+        if r["missing_unresolved"]:
+            undecided.append(f"{k}:lethe_missing_unresolved")
         if k == "dm":
             # with subset_search_incomplete the counts are upper bounds: a positive one is
             # undecided (the anonymous-individual search was cut short), not a failure
@@ -290,6 +302,15 @@ def main():
     if not 0 <= args.timeout <= 1000000:   # (gemo.api.MAX_TIMEOUT; 0: no limit)
         ap.error("--timeout must be from 0 to 1000000 seconds")
 
+    report = None
+    if args.out:
+        # created now, as a new file (never one that exists: a case, an imported document, an
+        # earlier report), so that a name that is taken stops the suite before it runs
+        try:
+            report = open(args.out, "x", encoding="utf-8")
+        except OSError as e:
+            sys.exit(f"run_suite: cannot create the report {args.out} (it must be a new file): {e.strerror}")
+
     case_dir = generated_dir = None
     if args.cases:
         if args.generate and not os.path.lexists(args.cases):
@@ -307,7 +328,8 @@ def main():
             gen.append("--short-names")
         if args.hard:
             gen.append("--hard")
-        subprocess.run(gen, check=True)
+        if subprocess.run(gen).returncode != 0:
+            sys.exit("run_suite: generating the cases failed")
     if not case_dir or not os.path.isdir(case_dir):
         sys.exit(f"run_suite: no such case directory: {case_dir}")
     owls, unpaired = case_files(case_dir)
@@ -330,10 +352,10 @@ def main():
     inconclusive = sum(1 for r in results if r.get("lethe_inconclusive"))
     print(f"cases: {len(results)}  " + "  ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
           + f"  (LETHE inconclusive: {inconclusive})")
-    if args.out:
-        with open(args.out, "w") as f:
+    if report is not None:
+        with report:
             for r in results:
-                f.write(json.dumps(r) + "\n")
+                report.write(json.dumps(r) + "\n")
     all_ok = counts.get("ok", 0) == len(results)
     if generated_dir:
         if all_ok:

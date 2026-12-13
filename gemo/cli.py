@@ -91,10 +91,16 @@ def _stderr_is_an_input_argument(argv):
     return False
 
 
+# the help texts (not taken from __doc__, which python -OO removes)
+_DESCRIPTION = """Computes the general module gm*_Sigma(O) of the ontology for the signature and writes it in OWL
+functional syntax (default: ./gmStar.owl, '-' for standard output)."""
+_EPILOG = """--timeout covers the whole run, including writing the results: a destination that cannot take
+them in time (e.g. a named pipe without a reader) makes the run a time-out (exit code 3)."""
+
+
 def build_parser():
-    p = _Parser(prog="gemo", description=__doc__.split("\n\n")[1],
-                                epilog=__doc__.split("\n\n")[3],
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = _Parser(prog="gemo", description=_DESCRIPTION, epilog=_EPILOG,
+                formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("ontology", help="input ontology (OWL functional syntax, RDF/XML, ...; ALC part is used)")
     p.add_argument("signature", help="signature file (line 1: concept names, line 2: role names)")
     p.add_argument("-o", "--output", default="gmStar.owl", type=_destination,
@@ -485,32 +491,6 @@ def _summary_deadline(deadline):
     return None if deadline is None else max(deadline, time.monotonic()) + SUMMARY_GRACE
 
 
-def _fixed_hash_seed():
-    """Run the command line under a fixed string-hash seed. Python randomises the hash of str per
-    process, and the iteration order of sets and dicts of names decides which of several equally
-    cheap proofs the algorithm records, so dm (never gm* or gm, and always a correct module) could
-    differ from run to run on the same input (audit round 7). If PYTHONHASHSEED is not set, the
-    process replaces itself, before reading any input or writing anything, by the same interpreter
-    (same flags) running this same package with PYTHONHASHSEED=0. Not on Windows, where exec
-    starts a new process and the caller would see this one end early; set PYTHONHASHSEED there
-    (the Protege plugin does). An in-process call of main(argv) is never re-executed."""
-    if os.environ.get("PYTHONHASHSEED") not in (None, "", "random") or os.name != "posix" or not sys.executable:
-        return
-    import subprocess
-    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    code = ("import sys; sys.path.insert(0, " + repr(package_parent) + "); "
-            "from gemo.cli import main; raise SystemExit(main())")
-    env = dict(os.environ, PYTHONHASHSEED="0")
-    try:
-        for stream in (sys.stdout, sys.stderr):   # (None when the descriptor is closed)
-            if stream is not None:
-                stream.flush()
-        os.execve(sys.executable, [sys.executable] + subprocess._args_from_interpreter_flags()
-                  + ["-c", code] + sys.argv[1:], env)
-    except (OSError, ValueError):
-        return   # (cannot re-execute or flush: run as is)
-
-
 def main(argv=None):
     """The command line (argv: the arguments, default sys.argv[1:]); returns the exit status.
     For the run, sys.stderr is a _Diagnostics, and the "gemo" logger writes only to it (a handler
@@ -519,8 +499,18 @@ def main(argv=None):
     given) a silenced standard error descriptor is pointed back to its file at the end, unless an
     exception (other than SystemExit) propagates, whose traceback could reach that file; the
     command line (argv None) keeps it silenced until the process exits."""
-    if argv is None:
-        _fixed_hash_seed()
+    with _MAIN_LOCK:
+        return _locked_main(argv)
+
+
+# main() changes process-wide state for the run (sys.stderr, the "gemo" logger, the standard
+# error descriptor) and restores it afterwards: overlapping calls (threads of a hosting
+# application) would restore it in the wrong order, e.g. a call ending while another runs would
+# let the other's diagnostics reach the host's handlers (audit round 8). They run one at a time.
+_MAIN_LOCK = threading.Lock()
+
+
+def _locked_main(argv):
     real_stderr = sys.stderr
     diag = _Diagnostics(real_stderr)   # (holds the diagnostics back from here on, see there)
     diag.set_deadline(time.monotonic() + SUMMARY_GRACE)   # until the arguments are parsed (a usage error)
@@ -714,7 +704,8 @@ def _write_summary(path, summary, keys, inputs, exclusive, deadline, written=(),
 def _publish(items, keys, inputs, exclusive, deadline, written=None, absent=None):
     """Write the texts of items [(option, destination, text)], UTF-8 encoded, in three steps.
 
-    1. Every destination is opened and checked. One that did not exist when the run started
+    1. Every destination is opened and checked (a named pipe only checked, see step 2). One
+       that did not exist when the run started
        (absent, a set of destinations; default: those that do not exist now) is always a new
        file: it is written to a new private file in the directory where it is to be created (see
        _open), to be published under its name in step 3 (which must be free now, and not be
@@ -726,7 +717,12 @@ def _publish(items, keys, inputs, exclusive, deadline, written=None, absent=None
        of the files written (written) or opened here (the private files included), nor
        (exclusive) an existing regular file (for the standard output, which the shell has
        opened: a non-empty one).
-    2. The private files are written, then the existing destinations (truncated, in place).
+    2. The private files are written, then the existing destinations (truncated, in place),
+       the named pipes last, in their order: each is opened only now, checked again (it must
+       still be the named pipe checked in step 1), written and closed before the next one is
+       opened, so that a reader that reads them one after the other (cat a.pipe b.pipe) gets
+       each result and its end (opening them all first would wait for a reader of the second
+       while that reader waits for the end of the first: audit round 8).
     3. Only once everything is written, and before the deadline, the private files are
        published, each under its name only if that is still free (see _link_new): a file that
        another program has created there meanwhile is never replaced (that destination is then
@@ -745,8 +741,21 @@ def _publish(items, keys, inputs, exclusive, deadline, written=None, absent=None
         absent = {dest for _, dest, _ in items if _identity(dest)[0][0] == "path"}
     protected = _protected(keys, inputs) | set(written)
     opened, new_names = [], set()   # _Destination; the names of the new files
+    pipes = []   # (option, destination, data, identity) of the named pipes, written last (step 2)
     try:
         for name, dest, text in items:
+            if dest != STDOUT and dest not in absent:
+                try:
+                    st = os.stat(dest)
+                except OSError:
+                    st = None
+                if st is not None and stat.S_ISFIFO(st.st_mode):
+                    key = _key(st)[0]
+                    if key in protected:
+                        raise _Refused(f"{name} {dest} is one of the input files or another output")
+                    protected.add(key)
+                    pipes.append((name, dest, text.encode("utf-8"), key))
+                    continue
             d = _open(name, dest, exclusive, deadline, dest in absent)
             opened.append(d)
             if d.fd < 0:   # a replaced sys.stdout without a descriptor
@@ -793,6 +802,20 @@ def _publish(items, keys, inputs, exclusive, deadline, written=None, absent=None
                 raise
             if d.temp is not None:
                 d.close()   # (before it is linked and its private name removed: Windows)
+        for name, dest, data, key in pipes:
+            d = _open(name, dest, exclusive, deadline)   # (waits for a reader, until the deadline)
+            opened.append(d)
+            st = os.fstat(d.fd)
+            # (a pipe without an identity, see _key, can only be checked to be one)
+            if d.temp is not None or not stat.S_ISFIFO(st.st_mode) or (key[0] == "file" and _key(st)[0] != key):
+                raise _Refused(f"{name} {dest} was replaced meanwhile; nothing is written to it")
+            written.append(key)
+            _check_deadline(deadline, f"before writing {name} {dest}")
+            try:
+                _write_all(d.fd, data, False, deadline)
+            except _WriteTimeout:
+                raise _WriteTimeout(f"time limit reached while writing {name} {dest}")
+            d.close()   # (its reader gets the end of this result before the next pipe is opened)
         _check_deadline(deadline, "before publishing the results")
         for d in opened:
             if d.temp is not None:
@@ -832,6 +855,8 @@ def _open(name, dest, exclusive, deadline, new=False):
     now, a new private file in the directory of the file to be created (see _new_file)."""
     _check_deadline(deadline, f"before opening {dest}")
     if dest == STDOUT:
+        if sys.stdout is None:   # (its descriptor was closed when the interpreter started)
+            raise OSError(errno.EBADF, "the standard output is closed")
         fd = _stdout_fd()
         try:
             sys.stdout.flush()

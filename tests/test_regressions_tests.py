@@ -321,7 +321,8 @@ def test_run_suite_counts_lethe_failures_as_inconclusive(tmp_path, monkeypatch):
     rs = load_run_suite()
     write(tmp_path / "case.owl", "Ontology(\nSubClassOf(<urn:A> <urn:B>)\n)\n")
     write(tmp_path / "case.sig", "urn:A urn:B\n\n")
-    record = {"unsound": 0, "missing": 0, "sampled_missing": 0, "sampled_checked": 1,
+    record = {"unsound": 0, "missing": 0, "sampled_missing": 0, "sampled_checked": 1, "sigma_axioms_missing": 0,
+              "sigma_axioms_checked": 1, "missing_confirmed": 0, "missing_unresolved": 0,
               "ui_status": "ui_timeout", "ui_size": -1, "result_size": 1, "problems": []}
     monkeypatch.setattr(rs, "oracle", lambda *a, **k: dict(record))
 

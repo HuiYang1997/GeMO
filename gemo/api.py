@@ -230,6 +230,20 @@ def resolve_input(path):
     return real, (st_real.st_dev, st_real.st_ino)
 
 
+def _supplied_path(path):
+    """The input path as supplied, made absolute without resolving anything (symbolic links and
+    .. are left to the file system, as when the path itself is opened); ValueError if the name
+    is not UTF-8 (which GemoTools refuses)."""
+    path = os.fsdecode(os.fspath(path))
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    try:
+        os.fsencode(path).decode("utf-8")
+    except UnicodeError:
+        raise ValueError(f"{path!r}: the file name is not UTF-8, which the Java tools of GeMo need") from None
+    return path
+
+
 def _capture(path, identity, directory, name):
     """A copy, in the run's directory, of the input file path, read through one open descriptor
     whose file must be the one checked (identity): the run reads only the copy (GemoTools and
@@ -302,9 +316,14 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
 
     start = time.time()
     timeout = check_timeout(timeout)
-    # resolve the paths once, through the file system, and use only the resolved paths
-    # (os.path.abspath is lexical and can name another file); GemoTools must then read exactly
-    # the ontology file checked here (same identity)
+    # resolve the paths once, through the file system, for the identity checks (os.path.abspath
+    # is lexical and can name another file); GemoTools must then read exactly the ontology file
+    # checked here (same identity). It reads it at the path as supplied, made absolute (symbolic
+    # links and .. kept): the document IRI, against which the relative imports and IRIs of the
+    # document are resolved (RDF/XML without xml:base), is that of the supplied path, as for any
+    # other reader of the path (the oracle), not that of the file the links lead to, whose
+    # directory may hold other imported documents (audit round 8)
+    document_path = _supplied_path(ontology_path)
     ontology_path, ontology_id = resolve_input(ontology_path)
     signature_path, signature_id = resolve_input(signature_path)
     if workspace is not None:
@@ -331,11 +350,11 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
             run_dir = tempfile.mkdtemp(prefix="run-", dir=workspace)
         # the signature is read once, into the run directory, and only that copy is used
         signature_copy = _capture(signature_path, signature_id, run_dir, "input.sig")
-        snapshot = take_snapshot(ontology_path, signature_copy, run_dir, timeout=remaining(deadline))
+        snapshot = take_snapshot(document_path, signature_copy, run_dir, timeout=remaining(deadline))
         # GemoTools could not take the identity of the file it read (Windows): it read the file
         # at the path; if that is not the file identified before, it may have read another one
         # (which, moved elsewhere afterwards, would not be protected: the list is not complete)
-        replaced = snapshot.root is None and _identity_now(ontology_path) != ontology_id
+        replaced = snapshot.root is None and _identity_now(document_path) != ontology_id
         result.input_documents = sorted(set(snapshot.documents) | {ontology_path})
         result.input_documents_complete = snapshot.documents_complete and not replaced
         result.input_identities = sorted(set(result.input_identities) | snapshot.identities)

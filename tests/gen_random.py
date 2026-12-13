@@ -166,6 +166,14 @@ def main():
     if short and hard:
         sys.exit("gen_random: --short-names and --hard exclude each other")
     os.makedirs(out_dir, exist_ok=True)
+    # every file is created as a new one (mode "x": never an existing file, nor through a
+    # symbolic link); an existing case name stops the generation before anything is written
+    taken = [p for i in range(n) for p in (os.path.join(out_dir, f"case{i}.owl"), os.path.join(out_dir, f"case{i}.sig"),
+                                           os.path.join(out_dir, "imports", f"case{i}_imp.owl"))
+             if os.path.lexists(p)]
+    if taken:
+        sys.exit("gen_random: refusing to overwrite existing files: " + " ".join(taken[:5])
+                 + (" ..." if len(taken) > 5 else ""))
     rng = random.Random(seed)
 
     for i in range(n):
@@ -173,11 +181,11 @@ def main():
             ont, sig, imports = hard_case(rng, out_dir, i)
             # newline="": LF, CR and CRLF inside literals are written as they are
             for path, text in imports.items():
-                with open(path, "w", encoding="utf-8", newline="") as f:
+                with open(path, "x", encoding="utf-8", newline="") as f:
                     f.write(text)
-            with open(os.path.join(out_dir, f"case{i}.owl"), "w", encoding="utf-8", newline="") as f:
+            with open(os.path.join(out_dir, f"case{i}.owl"), "x", encoding="utf-8", newline="") as f:
                 f.write(ont)
-            with open(os.path.join(out_dir, f"case{i}.sig"), "w", encoding="utf-8", newline="") as f:
+            with open(os.path.join(out_dir, f"case{i}.sig"), "x", encoding="utf-8", newline="") as f:
                 f.write(sig)
             continue
         n_c = rng.randint(3, 7)
@@ -231,10 +239,10 @@ def main():
         sig_c = rng.sample(used_c, k_c) if used_c else []
         sig_r = rng.sample(used_r, rng.randint(0, len(used_r))) if used_r else []
 
-        with open(os.path.join(out_dir, f"case{i}.owl"), "w") as f:
+        with open(os.path.join(out_dir, f"case{i}.owl"), "x") as f:
             f.write("Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n")
             f.write("Ontology(\n" + "\n".join(axioms) + "\n)\n")
-        with open(os.path.join(out_dir, f"case{i}.sig"), "w") as f:
+        with open(os.path.join(out_dir, f"case{i}.sig"), "x") as f:
             f.write(" ".join(full(c) for c in sig_c) + "\n")
             f.write(" ".join(full(r) for r in sig_r) + "\n")
 
