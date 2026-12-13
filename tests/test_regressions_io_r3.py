@@ -145,6 +145,22 @@ def test_deductive_module_is_exact(tmp_path):
     assert result.stats["dm"]["axioms"] == 5
 
 
+# found by the --hard suite after round 3: renaming a name the clause format cannot represent
+# (here _D0) copied the renamed axiom with new anonymous individuals, splitting an individual
+# shared with an unrenamed axiom and a declaration
+def test_blank_node_shared_with_a_renamed_axiom_stays_shared(tmp_path):
+    ont = ("Ontology(\n"
+           " Declaration(Annotation(<urn:source> _:b0) Class(<urn:B>))\n"
+           " SubClassOf(Annotation(<urn:source> _:b0) <urn:A> <_D0>)\n"
+           " SubClassOf(Annotation(<urn:source> _:b0) <_D0> <urn:B>)\n"
+           ")\n")
+    result = gemo(tmp_path, ont, "urn:A urn:B\n\n", deductive_module=True)
+    dm = result.deductive_module
+    ids = re.findall(r"Annotation\(<urn:source> (_:[^)]+)\)", dm)
+    assert len(ids) == 3 and len(set(ids)) == 1, dm
+    assert "<_D0>" in dm
+
+
 # 11: a SIGTERM between the creation of a child process and its registration
 @pytest.mark.skipif(not hasattr(signal, "SIGTERM") or os.name != "posix", reason="needs POSIX signals")
 def test_sigterm_during_launch_still_stops_the_child(tmp_path, monkeypatch):

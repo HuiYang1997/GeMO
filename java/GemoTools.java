@@ -456,6 +456,12 @@ public class GemoTools {
                 mapping.append(e.isOWLClass() ? 'C' : 'R').append('\t').append(fresh).append('\t')
                         .append(hex(e.getIRI().toString())).append('\n');
             }
+            // the renamer copies every changed axiom with an OWLObjectDuplicator, which gives
+            // anonymous individuals new IDs unless the manager keeps them: without this, an
+            // individual shared by a renamed and an unrenamed axiom (or declaration) would be
+            // split into two in the snapshot and in dm (the IDs were already made distinct per
+            // document when the closure was loaded)
+            man.getOntologyConfigurator().withRemapAllAnonymousIndividualsIds(false);
             OWLEntityRenamer renamer = new OWLEntityRenamer(man, Collections.singleton(flat));
             man.applyChanges(renamer.changeIRI(renaming));
             try (OutputStream o = new FileOutputStream(out)) {
