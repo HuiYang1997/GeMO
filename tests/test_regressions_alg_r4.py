@@ -178,7 +178,7 @@ def test_backward_subsumption_equal_size_batches():
         h.add_hyperedge({1000}, head)
         h.horn_coding.add_iniitial(f"sub:{h.get_hyperedge_id({1000}, head)}")
     start = time.monotonic()
-    h.deleteRedundantEdges(time_budget=60)
+    h.deleteRedundantEdges()
     assert time.monotonic() - start < 10
     assert len(h.get_hyperedge_id_set()) == 2 ** k
     assert not h.has_hyperedge({1000}, set(range(1, 2 * k, 2)) | {999})

@@ -279,7 +279,7 @@ def test_backward_subsumption_skips_incomparable_equal_size_clauses():
         add(h, {1}, {10 + i})
     add(h, {1}, {11, 5})
     start = time.monotonic()
-    h.deleteRedundantEdges(time_budget=10.0)
+    h.deleteRedundantEdges()
     assert time.monotonic() - start < 10
     assert (frozenset({1}), frozenset({11, 5})) not in clauses(h)
     assert len(h.get_hyperedge_id_set()) == n

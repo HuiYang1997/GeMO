@@ -3,6 +3,18 @@ import os, pickle
 from .tools import log
 
 
+def _atom_key(atom):
+    # run-independent sort key of a Horn atom: a string (edge or scheme atom), or a frozenset of
+    # definers (a conflict of D_Sigma(O), see resolution.get_result)
+    if isinstance(atom, frozenset):
+        return (1, tuple(sorted(atom)))
+    return (0, (atom,))
+
+
+def _premise_key(pre):
+    return sorted(map(_atom_key, pre))
+
+
 class horn_encoding(object):
     def __init__(self, clauses=None, answer_literals=None, root='0'):
         if clauses is None:
@@ -97,7 +109,7 @@ class horn_encoding(object):
             # premise sets in a fixed order: the index of an inference breaks ties between
             # proofs of equal cost, and the iteration order of a set of strings changes from
             # run to run (hash randomisation), which made dm differ between runs (audit round 7)
-            for pre in sorted(self.clauses[con], key=sorted):
+            for pre in sorted(self.clauses[con], key=_premise_key):
                 need = {n for n in pre if n not in literals}
                 if not need <= reachable:  # a premise that is never derived
                     continue

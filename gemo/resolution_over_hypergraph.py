@@ -1,7 +1,7 @@
 import time
 import os
 from .resolution import subH
-from .hypergraph_ont import Hypergraph_ont
+from .hypergraph_ont import Hypergraph_ont, _edge_order, _node_key
 from .tools import log
 
 
@@ -66,8 +66,8 @@ class resolution(Hypergraph_ont):
         if not Pe:
             return set([])
 
-        # build subH
-        for e_id in Pe:
+        # build subH, in creation order (run-independent: it fixes the ids of the copies)
+        for e_id in sorted(Pe, key=_edge_order):
             e_tail, e_head = self.get_hyperedge_tail(e_id), self.get_hyperedge_head(e_id)
 
             self.sub_H.r_appeared.update({self.get_role(n) for n in e_head if isinstance(n, frozenset)})
@@ -106,9 +106,11 @@ class resolution(Hypergraph_ont):
         if cached is not None and cached[0] == key:
             return cached[1]
         lits, parents = {}, {}
-        for e in key:
+        # in creation order: the order of the definers in these dicts is the order in which
+        # useless_definers tries its bounded tests (run-independent)
+        for e in sorted(key, key=_edge_order):
             tail_definers = [n for n in self.get_hyperedge_tail(e) if isinstance(n, str) and n[:1] == 'D']
-            for n in self.get_hyperedge_head(e):
+            for n in sorted(self.get_hyperedge_head(e), key=_node_key):
                 if isinstance(n, frozenset):
                     D, r = self.get_role_and_definer(n)
                     lits.setdefault(D, set()).add(('E' if 'E' in n else 'A', r))
@@ -128,7 +130,9 @@ class resolution(Hypergraph_ont):
             self.sub_H.horn_coding.add_inferences([f"{self.sub_H.type}:{e}"], frozenset())
             result_sube.add(e if type == 'edge_id' else frozenset())
         elif self.sub_H.has_node(-1):
-            for sub_e_id in self.sub_H.get_backward_star(-1):
+            # in creation order: the order of the recorded inferences breaks ties between equally
+            # cheap proofs (horn_encoding._justify), run-independently
+            for sub_e_id in sorted(self.sub_H.get_backward_star(-1), key=_edge_order):
                 e_tail = self.sub_H.get_hyperedge_tail(sub_e_id)
 
                 if not all(isinstance(n, str) and n[:1] == 'D' for n in e_tail):
