@@ -181,7 +181,7 @@ def _silence_fd(fd):
 class _Diagnostics:
     """The standard error of the command (sys.stderr and the logging handler write here).
 
-    * buffer(): if the standard error is a regular file, it might be a document of the input,
+    * buffer_until_known(): if the standard error is a regular file, it might be a document of the input,
       known only once the input is read (2>>imported.owl): the diagnostics are kept (in memory,
       then in a temporary file if they grow large, e.g. the trace of -v) until release() (they
       are written then) or silence() (dropped, and the descriptor is pointed to the null
@@ -221,7 +221,7 @@ class _Diagnostics:
     def write(self, text):
         if not self.dead:
             if self.pending is not None:
-                self.pending.write(text)
+                self.pending.write(text.encode("utf-8", "surrogatepass"))
             else:
                 self._emit(text)
         return len(text)
@@ -232,16 +232,18 @@ class _Diagnostics:
     def buffer_until_known(self):
         if not self.dead and self.pending is None:
             import tempfile
-            self.pending = tempfile.SpooledTemporaryFile(max_size=1 << 23, mode="w+", encoding="utf-8",
-                                                         errors="surrogatepass", newline="")
+            self.pending = tempfile.SpooledTemporaryFile(max_size=1 << 23)
 
     def release(self):
         pending, self.pending = self.pending, None
         if pending is not None:
             with pending:
                 pending.seek(0)
-                for chunk in iter(lambda: pending.read(1 << 16), ""):
-                    self.write(chunk)
+                import codecs
+                decoder = codecs.getincrementaldecoder("utf-8")("surrogatepass")
+                for chunk in iter(lambda: pending.read(1 << 16), b""):
+                    self.write(decoder.decode(chunk))
+                self.write(decoder.decode(b"", final=True))
 
     def silence(self):
         if self.pending is not None:
