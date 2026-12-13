@@ -1,23 +1,27 @@
+"""Resolution on the clause hypergraph (role isolation, role and concept elimination, Op1, Op2).
+
+Reproducibility (audit round 8): the results (gm*, gm, dm, statistics) depend on the input only,
+not on Python's string-hash seed nor on the speed of the machine. Python iterates sets of strings
+(definers, roles, edge ids "e1", "e2", ...) and of role literals in an order that changes from run
+to run, and where several derivations give the same clause the first one is recorded (and dm is
+traced from the recorded ones). So every iteration whose order can decide which derivation comes
+first, which clauses are created first (halp numbers them in creation order, and many orders
+below follow these ids), or how a bounded test spends its budget runs in a run-independent order:
+edges by creation order (_edge_order), nodes by _node_key, definers and roles by name. Sets of
+ints (concept ids, expression ids) iterate the same way for the same sequence of operations.
+All budgets count work, never elapsed time; the user's --timeout is the only time-based
+cancellation.
+"""
 # from halp.directed_hypergraph import DirectedHypergraph
 import copy
 import heapq
 import itertools
-import time
 from collections import deque
 
-from .hypergraph_ont import Hypergraph_ont, _edge_order
+from .hypergraph_ont import Hypergraph_ont, _edge_order, _node_key
 from itertools import product
 from .horn_encoding import horn_encoding
 from .tools import log
-
-
-def _node_key(n):
-    # run-independent sort key of a node (int, str or frozenset role literal)
-    if isinstance(n, frozenset):
-        return (2, 0, tuple(sorted(map(str, n))))
-    if isinstance(n, int):
-        return (0, n, ())
-    return (1, 0, (str(n),))
 
 
 def replace(l1, l2, A):
@@ -462,8 +466,10 @@ class subH(Hypergraph_ont):
             m_tail |= ct
             m_head |= ch
             if len(alts) > 1:
+                # (a total order: the side of the literals breaks the remaining ties)
                 positions.append(sorted(alts, key=lambda a: (len(a[0]) + len(a[1]),
-                                                             sorted(map(_node_key, a[0] | a[1])))))
+                                                             sorted(map(_node_key, a[0] | a[1])),
+                                                             sorted(map(_node_key, a[0])))))
         if m_tail & m_head or self.find_subsumer(m_tail, m_head) is not None:
             return True
         if not deep or not positions:
@@ -537,9 +543,11 @@ class subH(Hypergraph_ont):
         return nodes_to_renew, new_edges
 
     def forget_one(self, A, orginalEdges, avaliableEdges):
-        # forget one node A
-        e_forward = set(self.get_forward_star(A))
-        e_backward = set(self.get_backward_star(A))
+        # forget one node A. The premise pairs are taken in creation order (run-independent):
+        # of equal resolvents, the first derivation is recorded (add_derived_clause), and the
+        # order of the new edges fixes their ids, hence everything that is ordered by them
+        e_forward = sorted(self.get_forward_star(A), key=_edge_order)
+        e_backward = sorted(self.get_backward_star(A), key=_edge_order)
 
         new_edges = set([])
 
@@ -555,10 +563,16 @@ class subH(Hypergraph_ont):
 
         return new_edges
 
-    def deleteRedundantEdges(self, time_budget=10.0):
+    # bound on the work of one deleteRedundantEdges pass: subset tests plus clauses visited
+    SUBSUMPTION_WORK_LIMIT = 50_000_000
+
+    def deleteRedundantEdges(self, work_limit=None):
         """Delete the clauses subsumed by another (eligible, see may_subsume) clause. This is only
-        an optimisation, so it stops (keeping the remaining clauses) once the time budget is
-        used up.
+        an optimisation, so it stops (keeping the remaining clauses) once its work bound is used
+        up: work_limit (default SUBSUMPTION_WORK_LIMIT) subset tests and visited clauses. A count
+        of steps, not elapsed time (audit round 8: a 10-second budget made the clauses kept, and
+        so the recorded proofs and dm, depend on the speed and load of the machine); the user's
+        --timeout is the only time-based cancellation.
 
         One pass over the clauses in order of increasing number of literals (0 in tails and -1
         in heads are neutral). A subsumer has at most as many literals as the clause it
@@ -574,7 +588,7 @@ class subH(Hypergraph_ont):
         size, or clauses without a common literal, are not compared at all: the clauses of one
         size are compared with the indexed smaller ones and among themselves only for
         equality (hashing), and indexed after their whole batch."""
-        deadline = time.monotonic() + time_budget
+        work = self.SUBSUMPTION_WORK_LIMIT if work_limit is None else work_limit
         lits = {}
         freq = {}
         for e in self.get_hyperedge_id_set():
@@ -598,15 +612,18 @@ class subH(Hypergraph_ont):
             equal, batch = {}, []
             while k < len(order) and len(lits[order[k]]) == size:
                 c = order[k]
-                if k % 64 == 0 and time.monotonic() > deadline:
-                    log('subsumption deletion stopped (time budget used)')
+                work -= 1
+                if work < 0:
+                    log('subsumption deletion stopped (work bound used)')
                     return
                 k += 1
                 lc = lits[c]
                 subsumer = universal if universal is not None else equal.get(lc)
                 if subsumer is None:
                     for x in sorted(lc, key=rank.__getitem__):
-                        for e in index.get(x, ()):
+                        candidates = index.get(x, ())
+                        work -= len(candidates)
+                        for e in candidates:
                             if lits[e] <= lc:
                                 subsumer = e
                                 break
@@ -680,8 +697,10 @@ class subH(Hypergraph_ont):
             return 0
         if len(e_pos) * len(e_neg) > self.ELIMINATION_COST_LIMIT:
             return len(e_pos) * len(e_neg)
-        pos = [self.literals(e) for e in e_pos]
-        neg = [self.literals(e) for e in e_neg]
+        # (in creation order: the bounded tests of unusable_definers share a budget, so the order
+        # of the tests must be run-independent)
+        pos = [self.literals(e) for e in sorted(e_pos, key=_edge_order)]
+        neg = [self.literals(e) for e in sorted(e_neg, key=_edge_order)]
 
         # the premises are not tautologies (and tails never contain bottom, heads never top),
         # so the resolvent is one iff a name of one premise's tail occurs in the other
@@ -1530,7 +1549,7 @@ class subH(Hypergraph_ont):
                     if self.is_definer_clause(d):
                         register(d)
                         continue
-                    for n in self.fhead(d):
+                    for n in sorted(self.fhead(d), key=_node_key):
                         if not isinstance(n, frozenset):
                             continue
                         D, r = self.get_role_and_definer(n)
@@ -1680,13 +1699,14 @@ class subH(Hypergraph_ont):
         bottom in the head are neutral."""
         E = self.D2CD.exprs
         definers, literals = set(), []
-        for n in self.get_hyperedge_tail(e_id):
+        # (nodes in a run-independent order: new expressions get their ids in this order)
+        for n in sorted(self.get_hyperedge_tail(e_id), key=_node_key):
             if isinstance(n, str):
                 assert n[0] == 'D'
                 definers.add(n)
             elif n != 0:
                 literals.append(E.neg(self.node_expr(n)))
-        for n in self.get_hyperedge_head(e_id):
+        for n in sorted(self.get_hyperedge_head(e_id), key=_node_key):
             if n != -1:
                 assert isinstance(n, (int, str)) and not self.is_definer(n)
                 literals.append(self.node_expr(n))
@@ -1706,7 +1726,9 @@ class subH(Hypergraph_ont):
 
         set_counjunct = []
         list_edges = []
-        for e_id in edgesWithNegD:
+        # in creation order: the first clause with a role literal or a further definer decides
+        # the answer (run-independent)
+        for e_id in sorted(edgesWithNegD, key=_edge_order):
             tail_e =self.get_hyperedge_tail(e_id)
             log(self.get_hyperedge_attributes(e_id))
             assert tail_e == {0} or 0 not in tail_e
@@ -1778,7 +1800,9 @@ class subH(Hypergraph_ont):
             log('edges:', edgesQrD)
 
             # replace all positive D to conjunct_tail)
-            for e_id in edgesQrD:
+            # in creation order: of equal new clauses the first derivation is recorded
+            # (add_hyperedges_with_horn_encoding), run-independently
+            for e_id in sorted(edgesQrD, key=_edge_order):
                 tail = self.get_hyperedge_tail(e_id)
                 head = self.get_hyperedge_head(e_id)
 
@@ -1838,7 +1862,9 @@ class subH(Hypergraph_ont):
         while definerCandidates:
             definerUpdate = set([])
 
-            for D in definerCandidates:
+            # by name (run-independent): the order decides which of equal propagated clauses
+            # is created first and recorded in the Horn encoding (audit round 8)
+            for D in sorted(definerCandidates):
                 D_conjunct_tail, list_edges = self.get_conjunct_tail_for_one_D(D)
                 log("definer propogation:", D, D_conjunct_tail, list_edges)
                 if D_conjunct_tail:

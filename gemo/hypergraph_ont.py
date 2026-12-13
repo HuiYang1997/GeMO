@@ -183,6 +183,15 @@ def _edge_order(e_id):
     return (len(e_id), e_id)
 
 
+def _node_key(n):
+    # run-independent sort key of a node (int, str or frozenset role literal)
+    if isinstance(n, frozenset):
+        return (2, 0, tuple(sorted(map(str, n))))
+    if isinstance(n, int):
+        return (0, n, ())
+    return (1, 0, (str(n),))
+
+
 def _tokenize(text):
     tokens, i = [], 0
     while i < len(text):
@@ -735,8 +744,9 @@ class Hypergraph_ont(DirectedHypergraph):
         written as the same axiom (up to the order and nesting of operands), e.g. clauses of two
         definers with equal C_D."""
         E = self.D2CD.exprs
-        return (E.conj([self.node_expr(n) for n in self.get_hyperedge_tail(e_id)]),
-                E.disj([self.node_expr(n) for n in self.get_hyperedge_head(e_id)]))
+        # (nodes in a run-independent order: new expressions get their ids in this order)
+        return (E.conj([self.node_expr(n) for n in sorted(self.get_hyperedge_tail(e_id), key=_node_key)]),
+                E.disj([self.node_expr(n) for n in sorted(self.get_hyperedge_head(e_id), key=_node_key)]))
 
     def output_edges(self, edges=None):
         """The hyperedges (default: all) that make up the ontology written by
@@ -876,9 +886,11 @@ class Hypergraph_ont(DirectedHypergraph):
                 continue
             seen.add(d)
             stack.append((d, True))
+            # clauses and literals in a run-independent order: the order of the definitions
+            # and of their parts gives the new expressions their ids
             if self.has_node(d):
-                for e_id in self.get_forward_star(d):
-                    for n in self.get_hyperedge_head(e_id):
+                for e_id in sorted(self.get_forward_star(d), key=_edge_order):
+                    for n in sorted(self.get_hyperedge_head(e_id), key=_node_key):
                         if isinstance(n, frozenset):
                             D_next, _ = self.get_role_and_definer(n)
                             if D_next not in seen and D_next not in table.lengths:
@@ -886,13 +898,13 @@ class Hypergraph_ont(DirectedHypergraph):
         for d in order:
             conjuncts = []
             if self.has_node(d):
-                for e_id in self.get_forward_star(d):
+                for e_id in sorted(self.get_forward_star(d), key=_edge_order):
                     parts = []
-                    for n in self.get_hyperedge_tail(e_id):
+                    for n in sorted(self.get_hyperedge_tail(e_id), key=_node_key):
                         if n != d and n != 0:
                             assert isinstance(n, int)
                             parts.append(f"(not <{self.id2concept[n]}>)")
-                    for n in self.get_hyperedge_head(e_id):
+                    for n in sorted(self.get_hyperedge_head(e_id), key=_node_key):
                         if isinstance(n, int):
                             if n != -1:
                                 parts.append(f"<{self.id2concept[n]}>")
@@ -912,8 +924,8 @@ class Hypergraph_ont(DirectedHypergraph):
     def getedgelength(self, e_id):
         len_e = 0
 
-        # compute length of head
-        for n in self.get_hyperedge_head(e_id):
+        # compute length of head (in a run-independent order, see output_key)
+        for n in sorted(self.get_hyperedge_head(e_id), key=_node_key):
             if isinstance(n, str):
                 # concept built by conD-Elim / D-Prop, not a definer
                 assert n[0] != 'D'
@@ -928,7 +940,7 @@ class Hypergraph_ont(DirectedHypergraph):
                 len_e += 1
 
         # compute length of tail
-        for n in self.get_hyperedge_tail(e_id):
+        for n in sorted(self.get_hyperedge_tail(e_id), key=_node_key):
             if isinstance(n, int):
                 # n is atomic concept
                 len_e += 1

@@ -169,8 +169,8 @@ class traversalH(resolution):
         self.sub_H.id2role = self.id2role
         self.sub_H.D2CD = copy.deepcopy(self.D2CD)
 
-        # copy hyperedges
-        for e in Pe:
+        # copy hyperedges, in creation order (run-independent: it fixes the ids of the copies)
+        for e in sorted(Pe, key=_edge_order):
             e_tail, e_head = self.get_hyperedge_tail(e), self.get_hyperedge_head(e)
             # ignore all edges that contain literals of the form "\neg D" such that
             #           there exists D1 such that D \prec D1, Rol(D1) all not in Signature
@@ -201,7 +201,8 @@ class traversalH(resolution):
         computed by subH.eliminate_roles), then delete the clauses that still contain such
         roles (none) and the added conflicts of excluded definers."""
         new_edges_id = set([])
-        for conjunctD in set_conjunctD:
+        # (in a run-independent order: it fixes the ids of the new clauses)
+        for conjunctD in sorted(set_conjunctD, key=lambda s: (len(s), sorted(s))):
             # the empty conflict (top <= bot, a role isolation graph is inconsistent) is the
             # clause top <= bot; its Horn atom is frozenset() (get_result)
             tail = set(conjunctD) or {0}
@@ -326,7 +327,9 @@ class traversalH(resolution):
         all_edges = copy.deepcopy(edgesCandidate)
         while True:
             newEdges = set([])
-            for e in edgesCandidate:
+            # in creation order (run-independent: of equal conclusions the first derivation
+            # is recorded, and the order fixes the ids of the new clauses)
+            for e in sorted(edgesCandidate, key=_edge_order):
                 newEdges.update(self.sub_H.D_Elim_for_e(e, avaliable_r))
 
             edgesCandidate = set([])
