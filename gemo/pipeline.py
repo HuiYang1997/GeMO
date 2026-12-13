@@ -53,6 +53,10 @@ class traversalH(resolution):
             except FunctionTimedOut:
                 # todo: timeout
                 return False
+            if frozenset() in self.result_conjunctD:
+                # top <= bot: O is inconsistent, and the empty conflict subsumes every other
+                # one (delete_redundant_conjunct keeps it alone)
+                break
 
         for e_id in edgesInStarModule:
             assert e_id in self.horn_encoding.answer_literals
@@ -172,9 +176,12 @@ class traversalH(resolution):
         the clauses that still contain such roles."""
         new_edges_id = set([])
         for conjunctD in set_conjunctD:
-            if not self.sub_H.has_hyperedge(conjunctD, {-1}):
-                self.sub_H.add_hyperedge(conjunctD, {-1})
-                new_id = self.sub_H.get_hyperedge_id(conjunctD, {-1})
+            # the empty conflict (top <= bot, a role isolation graph is inconsistent) is the
+            # clause top <= bot; its Horn atom is frozenset() (get_result)
+            tail = set(conjunctD) or {0}
+            if not self.sub_H.has_hyperedge(tail, {-1}):
+                self.sub_H.add_hyperedge(tail, {-1})
+                new_id = self.sub_H.get_hyperedge_id(tail, {-1})
 
                 # horn-encoding
                 self.sub_H.horn_coding.add_inferences([frozenset(conjunctD)], f"sub:{new_id}")
@@ -187,7 +194,9 @@ class traversalH(resolution):
             if self.sub_H.has_node(D):
                 self.sub_H.D2QrD[D] = {D2Qr for D2Qr in self.D2QrD[D] if self.sub_H.has_node(D2Qr)}
         try:
-            self.sub_H.r_Res(new_edges_id)
+            if frozenset() not in set_conjunctD:
+                # (with top <= bot, simplify deletes every other clause)
+                self.sub_H.r_Res(new_edges_id)
         except FunctionTimedOut:
             log('time out in r_Res')
             return False
@@ -223,23 +232,46 @@ class traversalH(resolution):
         return len(self.sub_H.get_hyperedge_id_set()) != before
 
     def delete_unreferenced_definers(self):
-        """Definition 6, step 2, for definers: delete every clause containing not-D when no
-        remaining clause contains a literal Q r.D (e.g. because role elimination deleted it).
-        Deleting clauses can make further definers unreferenced, so repeat. Referenced
-        definers are taken from the edges, not from the nodes (HALP keeps isolated nodes)."""
+        """Definition 6, step 2, for definers, generalised to definers that are not reachable:
+        a clause is kept iff all its negative definers are reachable, where the definers of the
+        role literals Q r.D of the kept clauses are reachable (least fixpoint, starting from the
+        clauses without negative definer). This deletes the clauses of a definer that no clause
+        refers to (e.g. because role elimination deleted its literals), then those of the
+        definers referred to only by such clauses, and also whole cycles of definers referred
+        to only from within (e.g. D <= E r.D once the clause with E r.D outside is subsumed).
+
+        Sigma-inseparable (modulo the definers): the kept clauses are a subset, and a model of
+        them becomes a model of all clauses by interpreting every unreachable definer as empty:
+        each deleted clause contains not D for an unreachable D, and no kept clause contains an
+        unreachable definer (its negative definers are reachable, and the definers of its role
+        literals become reachable). Definers are not in the signature, and gm (definers replaced
+        by C_D) follows from the kept clauses by the same substitution argument as before.
+        Returns True if a clause was deleted."""
         H = self.sub_H
-        while True:
-            referenced = set()
-            for e in H.get_hyperedge_id_set():
-                for n in H.get_hyperedge_head(e):
-                    if isinstance(n, frozenset):
-                        referenced.add(H.get_role_and_definer(n)[0])
-            delete = {e for e in H.get_hyperedge_id_set()
-                      if any(H.is_definer(n) and n not in referenced for n in H.get_hyperedge_tail(e))}
-            if not delete:
-                return
-            for e in delete:
-                H.remove_hyperedge(e)
+        reachable, need, waiting, queue = set(), {}, {}, []
+        for e in H.get_hyperedge_id_set():
+            ds = {n for n in H.get_hyperedge_tail(e) if H.is_definer(n)}
+            if ds:
+                need[e] = len(ds)
+                for d in ds:
+                    waiting.setdefault(d, []).append(e)
+            else:
+                queue.append(e)
+        while queue:
+            e = queue.pop()
+            for n in H.get_hyperedge_head(e):
+                if isinstance(n, frozenset):
+                    D = H.get_role_and_definer(n)[0]
+                    if D not in reachable:
+                        reachable.add(D)
+                        for c in waiting.pop(D, ()):
+                            need[c] -= 1
+                            if need[c] == 0:
+                                queue.append(c)
+        delete = [e for e, k in need.items() if k > 0]
+        for e in delete:
+            H.remove_hyperedge(e)
+        return bool(delete)
 
     def mapback2sub_ont(self):
         # the goal: exactly the clauses whose axioms are written to gm* (output_edges: one

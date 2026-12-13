@@ -59,6 +59,8 @@ class resolution(Hypergraph_ont):
         log("definers follow r", r, Definers_r)
         if not Definers_r:
             return set([])
+        # the conflicts get_result can export consist of these definers (useless_definers)
+        self.sub_H.exportable_definers = frozenset(Definers_r)
 
         # locality module for the definers under r, inside the star module for Sigma
         Pe = set(self.star_module(set([]), Definers_r)) & set(avaliable_edegs)
@@ -107,7 +109,12 @@ class resolution(Hypergraph_ont):
         to D_Sigma(O) for the role r (paper, Def. 4 (i)): every D_i occurs under r, and at most
         one of them occurs only under an existential restriction E r.D_i."""
         result_sube = set([])
-        if self.sub_H.has_node(-1):
+        if self.sub_H.has_hyperedge({0}, {-1}):
+            # top <= bot (subH.resolution): the empty conflict, which subsumes all others
+            e = self.sub_H.get_hyperedge_id({0}, {-1})
+            self.sub_H.horn_coding.add_inferences([f"{self.sub_H.type}:{e}"], frozenset())
+            result_sube.add(e if type == 'edge_id' else frozenset())
+        elif self.sub_H.has_node(-1):
             for sub_e_id in self.sub_H.get_backward_star(-1):
                 e_tail = self.sub_H.get_hyperedge_tail(sub_e_id)
 
@@ -147,12 +154,18 @@ class resolution(Hypergraph_ont):
         if result_sube and not result_sube[0]:
             self.result_conjunctD = {result_sube[0]}
             return
-        kept, index = [], {}
-        for s in result_sube:
+        # (the sets are distinct; those of one size are indexed after the whole size, so equal
+        # sizes are never compared)
+        kept, index, batch = [], {}, []
+        for i, s in enumerate(result_sube):
+            if i and len(s) != len(result_sube[i - 1]):
+                for b in batch:
+                    index.setdefault(min(b), []).append(b)
+                batch = []
             if any(k <= s for D in s for k in index.get(D, ())):
                 continue
             kept.append(s)
-            index.setdefault(min(s), []).append(s)
+            batch.append(s)
         self.result_conjunctD = set(kept)
         return
 

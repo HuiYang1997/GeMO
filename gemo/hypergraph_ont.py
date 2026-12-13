@@ -753,9 +753,20 @@ class Hypergraph_ont(DirectedHypergraph):
             length = self.getedgelength(e_id)
             if key not in best or length < best[key][0]:
                 best[key] = (length, e_id)
+        # Theorem 4 deletes the clauses subsumed by others; merging restrictions (output_key)
+        # can expose a subsumption that the clauses do not show, e.g. A <= E r.(P u Q) and
+        # A <= E r.P u E r.Q u E s.B (heads {E r.D1} and {E r.D2, E r.D3, E s.D4}). An axiom
+        # L <= R whose conjuncts of L and disjuncts of R are among those of another axiom
+        # L' <= R' entails it, which is dropped (the stronger one is written).
+        signed = {}
+        for key in best:
+            lhs, rhs = key
+            signed[key] = frozenset([(0, c) for c in E.operands(lhs, 'and') if c != E.TOP]
+                                    + [(1, d) for d in E.operands(rhs, 'or') if d != E.BOT])
+        keep = minimal_sets(signed, lambda key: (E.digest[key[0]], E.digest[key[1]]))
         # write in an order independent of hyperedge creation (which follows set iteration)
-        return [e_id for key, (_, e_id) in
-                sorted(best.items(), key=lambda kv: (E.digest[kv[0][0]], E.digest[kv[0][1]]))]
+        return [best[key][1] for key in
+                sorted(keep, key=lambda key: (E.digest[key[0]], E.digest[key[1]]))]
 
     def hypergraph2ont(self, path_ont=None, type='idForm'):
         if not path_ont:
@@ -959,6 +970,33 @@ class Hypergraph_ont(DirectedHypergraph):
         return len(edges), sumLenEdge, max_length
 
 
+def minimal_sets(sets, order_key):
+    """The keys of the dict sets (key -> frozenset) whose set is not a superset of the set of
+    another key (of equal sets, the first by order_key). By increasing size; a kept set is
+    indexed under its rarest element after its whole size class (equal sizes are compared only
+    for equality), and a set is compared only with the indexed sets of its own elements."""
+    freq = {}
+    for v in sets.values():
+        for x in v:
+            freq[x] = freq.get(x, 0) + 1
+    order = sorted(sets, key=lambda k: (len(sets[k]), order_key(k)))
+    keep, index, batch, equal = [], {}, [], set()
+    for i, k in enumerate(order):
+        v = sets[k]
+        if i and len(v) != len(sets[order[i - 1]]):
+            for b in batch:
+                index.setdefault(min(sets[b], key=lambda x: (freq[x], x)), []).append(b)
+            batch, equal = [], set()
+        if not v:
+            return [k]   # an empty set (the first, by size) is a subset of every set
+        if v in equal or any(sets[o] <= v for x in v for o in index.get(x, ())):
+            continue
+        keep.append(k)
+        batch.append(k)
+        equal.add(v)
+    return keep
+
+
 class ExprTable:
     """Hash-consed concept expressions: a DAG in which equal subexpressions are stored once,
     identified by an int id. Nodes: ('top',), ('bot',), ('name', '<IRI>'), ('not', c),
@@ -980,8 +1018,9 @@ class ExprTable:
         # rendering: ids depend on creation order, which depends on set iteration order
         self.digest = []
         self._text = {}
-        self._ofn = {}
+        self._ofn = {}      # rendered strings of the small nodes only (see ofn)
         self._parsed = {}
+        self._jmemo = {}    # (kind, operand ids, depth) -> result of _junction
         self.TOP = self._intern(('top',))
         self.BOT = self._intern(('bot',))
 
@@ -1017,9 +1056,10 @@ class ExprTable:
         # q: 'some' / 'all', role: IRI without brackets
         return self._intern((q, role, c))
 
-    # nesting depth up to which same-role restrictions are merged (_junction); deeper ones are
-    # kept apart, which is equivalent too (bounds the recursion)
-    MERGE_DEPTH = 200
+    # nesting depth up to which same-role restrictions are merged and fillers factored
+    # (_junction, _factor share this budget); deeper ones are kept apart, which is equivalent
+    # too (bounds the recursion)
+    MERGE_DEPTH = 150
 
     def _junction(self, kind, cs, depth=0):
         unit, zero = (self.TOP, self.BOT) if kind == 'and' else (self.BOT, self.TOP)
@@ -1032,21 +1072,37 @@ class ExprTable:
                 return zero
             elif c != unit:
                 items.add(c)
+        # memoised: a DAG of shared expressions requests the same merge many times (e.g. the
+        # fillers of A r.X_i n A s.X_i with X_i = A r.X_(i+1) n A s.X_(i+1) and Y_i alike: the
+        # merge of X_0 n Y_0 asks for X_1 n Y_1 under r and under s, and so on: 2^n calls
+        # without the memo, n with it). The result depends on the operands and the depth only.
+        key = (kind, frozenset(items), depth)
+        res = self._jmemo.get(key)
+        if res is None:
+            res = self._junction_items(kind, items, depth, unit, zero)
+            self._jmemo[key] = res
+        return res
+
+    def _junction_items(self, kind, items, depth, unit, zero):
         # exact ALC identities: A r.C n A r.D = A r.(C n D) and E r.C u E r.D = E r.(C u D);
         # the restrictions on one role are merged into one, whose filler is built (and merged)
-        # the same way. Operands are already merged, so only the restrictions of different
+        # the same way, and factored (factor): A r.(P u T) n A r.(Q u T) = A r.((P n Q) u T),
+        # E r.(P n T) u E r.(Q n T) = E r.((P u Q) n T), so a shared part of the fillers is
+        # written once. Operands are already merged, so only the restrictions of different
         # operands can share a role.
         q = 'all' if kind == 'and' else 'some'
+        inner = 'or' if kind == 'and' else 'and'
         if depth < self.MERGE_DEPTH and len(items) > 1:
             groups = {}
             for c in items:
                 node = self.nodes[c]
                 if node[0] == q:
                     groups.setdefault(node[1], []).append(c)
-            for role, group in groups.items():
+            for role, group in sorted(groups.items()):
                 if len(group) > 1:
                     items.difference_update(group)
-                    filler = self._junction(kind, [self.nodes[c][2] for c in group], depth + 1)
+                    filler = self.factor([self.operands(self.nodes[c][2], inner) for c in group],
+                                         kind, depth + 1)
                     merged = self.quant(q, role, filler)
                     if merged == zero:
                         return zero
@@ -1075,13 +1131,18 @@ class ExprTable:
         conjuncts, disjuncts = self.operands(lhs, 'and'), self.operands(rhs, 'or')
         if conjuncts & disjuncts:
             return True
+        # a disjunction X_1 u ... u X_k among the conjuncts: lhs is a tautology if every X_i is a
+        # disjunct of rhs or its complement is another conjunct of lhs (then X_i n lhs is
+        # empty), e.g. (P u not Q) n Q <= P; dually for a conjunction among the disjuncts of rhs
         for c in conjuncts:
             node = self.nodes[c]
-            if node[0] == 'or' and node[1] <= disjuncts:
+            if node[0] == 'or' and all(x in disjuncts or self._complement_in(x, conjuncts)
+                                       for x in node[1]):
                 return True
         for d in disjuncts:
             node = self.nodes[d]
-            if node[0] == 'and' and node[1] <= conjuncts:
+            if node[0] == 'and' and all(x in conjuncts or self._complement_in(x, disjuncts)
+                                        for x in node[1]):
                 return True
         for ops in (conjuncts, disjuncts):
             for c in ops:
@@ -1089,6 +1150,14 @@ class ExprTable:
                 if node[0] == 'not' and node[1] in ops:
                     return True
         return False
+
+    def _complement_in(self, x, ops):
+        # is the complement of x (not x, or y if x = not y) one of ops? (nothing is created)
+        node = self.nodes[x]
+        if node[0] == 'not':
+            return node[1] in ops
+        neg = self.ids.get(('not', x))
+        return neg is not None and neg in ops
 
     def disj(self, cs):
         return self._junction('or', cs)
@@ -1188,10 +1257,19 @@ class ExprTable:
     # universal restrictions, then the rest
     _OFN_RANK = {'top': 0, 'bot': 0, 'name': 0, 'not': 0, 'some': 1, 'all': 2, 'and': 3, 'or': 3}
 
-    def ofn(self, i):
-        """Node i in OWL functional syntax (operands in a fixed order: _OFN_RANK, then text),
-        rendered from the nodes: the IRI of a name is copied as it is, never re-read. Only the
-        nodes below i are rendered, each once (cached). Iterative."""
+    # nodes up to this length have their rendered string cached (and sorted by it); larger
+    # operands are sorted by their digest and streamed, never cached
+    OFN_CACHE_LENGTH = 64
+
+    def _ofn_key(self, c):
+        # sort key of an operand in the written output
+        rank = self._OFN_RANK[self.nodes[c][0]]
+        if self.length[c] <= self.OFN_CACHE_LENGTH:
+            return (rank, 0, self._ofn_small(c))
+        return (rank, 1, self.digest[c])
+
+    def _ofn_small(self, i):
+        # ofn of a node of length <= OFN_CACHE_LENGTH (so are the nodes below it), cached
         cache = self._ofn
         t = cache.get(i)
         if t is not None:
@@ -1220,12 +1298,46 @@ class ExprTable:
             elif kind in ('some', 'all'):
                 t = f"{self._OFN[kind]}(<{node[1]}> {cache[node[2]]})"
             else:
-                ops = sorted((self._OFN_RANK[self.nodes[c][0]], cache[c]) for c in node[1])
-                t = f"{self._OFN[kind]}({' '.join(o for _, o in ops)})"
+                ops = sorted((self._OFN_RANK[self.nodes[c][0]], 0, cache[c]) for c in node[1])
+                t = f"{self._OFN[kind]}({' '.join(o for _, _, o in ops)})"
             cache[j] = t
         return cache[i]
 
-    def factor(self, clauses):
+    def ofn(self, i):
+        """Node i in OWL functional syntax (operands in a fixed order: _OFN_RANK, then their
+        text if small, else their digest), rendered from the nodes: the IRI of a name is copied
+        as it is, never re-read. Iterative; streamed into a list of fragments, so the memory is
+        linear in the length of the result: only the strings of small nodes are cached (caching
+        every subexpression's string would be quadratic for a nested chain E r.E r. ... B)."""
+        if self.length[i] <= self.OFN_CACHE_LENGTH:
+            return self._ofn_small(i)
+        out = []
+        stack = [i]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, str):
+                out.append(x)
+                continue
+            if self.length[x] <= self.OFN_CACHE_LENGTH:
+                out.append(self._ofn_small(x))
+                continue
+            node = self.nodes[x]
+            kind = node[0]
+            if kind == 'not':
+                stack += [")", node[1], "ObjectComplementOf("]
+            elif kind in ('some', 'all'):
+                stack += [")", node[2], f"{self._OFN[kind]}(<{node[1]}> "]
+            else:
+                ops = sorted(node[1], key=self._ofn_key)
+                stack.append(")")
+                for k in range(len(ops) - 1, -1, -1):
+                    stack.append(ops[k])
+                    if k:
+                        stack.append(" ")
+                stack.append(f"{self._OFN[kind]}(")
+        return "".join(out)
+
+    def factor(self, clauses, kind='and', depth=0):
         """Id of an expression equivalent to the conjunction of the clauses (each an iterable
         of literal ids, read as a disjunction). Clauses that are supersets of others are dropped
         (absorption), and a literal L shared by several clauses is factored out of them:
@@ -1233,25 +1345,29 @@ class ExprTable:
         this is repeated inside E_1 n ... n E_k and for the remaining clauses. The literal that
         saves most length is chosen first (ties broken by the stable digest), so a large
         restriction copied by the CNF into several clauses of a definer is written once, even if
-        the definer has other, unrelated clauses."""
+        the definer has other, unrelated clauses. kind='or': the dual (a disjunction of terms,
+        each a conjunction: (L n E_1) u ... u (L n E_k) = L n (E_1 u ... u E_k)). depth: the
+        nesting budget used so far (MERGE_DEPTH, shared with _junction)."""
         cls = sorted(set(frozenset(c) for c in clauses), key=len)
+        unit, zero = (self.TOP, self.BOT) if kind == 'and' else (self.BOT, self.TOP)
         if not cls:
-            return self.TOP
+            return unit
         if not cls[0]:
-            return self.BOT
+            return zero   # an empty clause (bottom) / an empty term (top)
         minimal = []
         for c in cls:
             if not any(m <= c for m in minimal):
                 minimal.append(c)
-        return self._factor(minimal, 0)
+        return self._factor(minimal, depth, kind)
 
-    def _factor(self, cls, depth):
+    def _factor(self, cls, depth, kind='and'):
         # cls: non-empty clauses, none a subset of another (so neither are the residuals of
         # the clauses containing a literal, which are factored by the recursive call)
+        inner = 'or' if kind == 'and' else 'and'
         parts = []
         while cls:
             best = None
-            if len(cls) > 1 and depth < 200:
+            if len(cls) > 1 and depth < self.MERGE_DEPTH:
                 count = {}
                 for c in cls:
                     for lit in c:
@@ -1260,13 +1376,12 @@ class ExprTable:
                 if cands:
                     best = max(cands, key=lambda lit: ((count[lit] - 1) * self.length[lit], self.digest[lit]))
             if best is None:
-                parts.extend(self.disj(c) for c in cls)
+                parts.extend(self._junction(inner, c, depth) for c in cls)
                 break
             group = [c - {best} for c in cls if best in c]
             cls = [c for c in cls if best not in c]
-            parts.append(self.disj([best, self._factor(group, depth + 1)]))
-        return self.conj(parts)
-
+            parts.append(self._junction(inner, [best, self._factor(group, depth + 1, kind)], depth))
+        return self._junction(kind, parts, depth)
 
 class LazyCD(dict):
     """Map definer D -> (C_D, |C_D|) whose strings are rendered on first access.
