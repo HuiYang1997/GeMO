@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GeMo 修改总结</title>
+<meta name="claude:search" content="A change log for the GeMo general-module extractor for ALC ontologies. Each change lists its location in the original and new code, the original error with a severity score from 1 to 5, the fix, and its impact with a before/after example. Opens with before/after test results as bars; changes can be filtered by group and severity. A datasheet-style release notes and bug-fix report.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Noto+Sans+SC:wght@400;600&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b0d14,#e8ebf7);--mute:light-dark(#4a5068,#9aa3c2);--zone:light-dark(#eef2ff,#141a30);--line:light-dark(#d5dcf5,#252d4d);--cob:#1240e0;--cobt:light-dark(#1240e0,#7d9bff);--bad:light-dark(#b3261e,#ff8a80)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk","Noto Sans SC",system-ui,sans-serif;font-weight:600;line-height:1.1;margin:0}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;overflow-wrap:anywhere}
+.band{padding:clamp(24px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header{background:var(--cob);color:#fff}
+header h1{font-size:clamp(32px,5vw,52px);line-height:1.05}
+header p{max-width:68ch;margin:14px 0 0;color:#dfe6ff;font-size:17px}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:clamp(20px,4vw,56px);align-items:end}
+@media(max-width:860px){.top{grid-template-columns:minmax(0,1fr)}}
+.chart{background:#fff;color:#0b0d14;padding:20px 22px;border-radius:4px}
+.chart h2{font-size:18px;margin-bottom:4px}
+.chart .sub{color:#4a5068;font-size:14px;margin:0 0 12px}
+.row{display:grid;grid-template-columns:8.5em minmax(0,1fr);gap:4px 12px;align-items:center;margin:10px 0}
+.row .lab{font-size:14px}
+.bars{display:grid;gap:3px}
+.bar{display:flex;align-items:center;gap:8px;font-size:13px;white-space:nowrap}
+.bar i{display:block;height:14px;border-radius:2px;background:#b9c3e6}
+.bar.n i{background:var(--cob)}
+.keys{display:flex;gap:16px;font-size:13px;color:#4a5068;margin-top:10px;flex-wrap:wrap}
+.keys span::before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:6px;vertical-align:-1px;background:#b9c3e6}
+.keys span.n::before{background:var(--cob)}
+.figs{display:flex;gap:28px;flex-wrap:wrap;margin-top:24px}
+.figs b{display:block;font:600 clamp(28px,4vw,40px)/1 "Space Grotesk",sans-serif}
+.figs span{font-size:14px;color:#dfe6ff}
+.scale{background:var(--zone)}
+.scale h2{font-size:22px;margin-bottom:12px}
+.lv{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+@media(max-width:860px){.lv{grid-template-columns:minmax(0,1fr)}}
+.lv div{font-size:14px;color:var(--mute)}
+.lv strong{display:block;color:var(--ink);font-size:15px;margin:6px 0 2px}
+.dots{display:inline-flex;gap:3px;vertical-align:middle}
+.dots i{width:10px;height:10px;border-radius:2px;background:var(--line)}
+.dots i.on{background:var(--cobt)}
+nav{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;gap:8px;overflow-x:auto;padding:10px max(5vw,16px);align-items:center}
+nav button{flex:none;font:inherit;font-size:14px;min-height:44px;padding:0 14px;border-radius:22px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+nav button[aria-pressed=true]{background:var(--cob);border-color:var(--cob);color:#fff}
+nav button:focus-visible{outline:3px solid var(--cobt);outline-offset:2px}
+nav .sep{flex:none;width:1px;height:28px;background:var(--line)}
+@media(max-width:900px){nav{position:static}}
+section.g{padding-top:clamp(24px,3vw,40px)}
+section.g>h2{font-size:clamp(22px,3vw,28px);padding:0 0 6px;border-bottom:2px solid var(--ink)}
+section.g>p{color:var(--mute);margin:8px 0 0}
+article{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr);gap:8px 32px;padding:22px 0;border-bottom:1px solid var(--line)}
+@media(max-width:760px){article{grid-template-columns:minmax(0,1fr)}}
+article h3{font-size:19px;margin:6px 0 10px}
+.meta{font-size:14px;color:var(--mute)}
+.meta .sev{display:flex;gap:8px;align-items:center;color:var(--ink);font-weight:600}
+.meta dl{margin:12px 0 0}
+.meta dt{font-size:13px;margin-top:8px}
+.meta dd{margin:0;color:var(--ink);font-size:13.5px;overflow-wrap:anywhere}
+.k{font-weight:600;font-size:14px;margin:12px 0 2px}
+.body p{margin:0;max-width:72ch}
+.ex{margin-top:12px;display:grid;grid-template-columns:minmax(0,1fr);gap:0;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.ex div{display:grid;grid-template-columns:5.5em minmax(0,1fr);gap:10px;padding:9px 12px;font-size:14.5px}
+.ex div+div{border-top:1px solid var(--line)}
+.ex span{color:var(--mute);font-size:13px}
+.ex .b p{color:var(--bad)}
+.ex .a{background:var(--zone)}
+.ex .a p{color:var(--cobt);font-weight:600}
+.new{display:inline-block;font-size:13px;font-weight:600;color:var(--cobt);border:1px solid var(--cobt);border-radius:3px;padding:1px 7px}
+footer{background:var(--zone);margin-top:40px}
+footer p{max-width:80ch;margin:0 0 10px;font-size:15px;color:var(--mute)}
+
+.empty{padding:30px 0;color:var(--mute)}
+</style>
+</head>
+<body>
+<header class="band">
+ <div class="wrap top">
+  <div>
+   <h1>GeMo 修改总结</h1>
+   <p id="lead"></p>
+   <div class="figs" id="figs"></div>
+  </div>
+  <div class="chart">
+   <h2>修改前后的测试结果</h2>
+   <p class="sub" id="chartsub"></p>
+   <div id="bars"></div>
+   <div class="keys"><span>原代码</span><span class="n">修改后</span></div>
+  </div>
+ </div>
+</header>
+
+<div class="band scale">
+ <div class="wrap">
+  <h2>错误指数</h2>
+  <div class="lv" id="scale"></div>
+ </div>
+</div>
+
+<nav aria-label="筛选"><div class="wrap" id="nav"></div></nav>
+
+<main class="band" style="padding-top:0">
+ <div class="wrap" id="list"></div>
+</main>
+
+<footer class="band">
+ <div class="wrap" id="foot"></div>
+</footer>
+
+<script>
+{
+const DATA = /*DATA*/null;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const dots = n => `<span class="dots" aria-hidden="true">${[1,2,3,4,5].map(i => `<i class="${i <= n ? 'on' : ''}"></i>`).join('')}</span>`;
+const S = DATA.stats;
+
+document.getElementById('lead').textContent = S.lead;
+document.getElementById('figs').innerHTML = S.figures.map(f => `<div><b>${esc(f.value)}</b><span>${esc(f.label)}</span></div>`).join('');
+document.getElementById('chartsub').textContent = S.chart_note;
+const max = Math.max(...S.bars.flatMap(b => [b.before, b.after]));
+document.getElementById('bars').innerHTML = S.bars.map(b => `
+ <div class="row"><div class="lab">${esc(b.label)}</div><div class="bars">
+  <div class="bar"><i style="width:${(b.before / max * 100).toFixed(1)}%"></i>${esc(b.before)}</div>
+  <div class="bar n"><i style="width:${(b.after / max * 100).toFixed(1)}%"></i>${esc(b.after)}</div>
+ </div></div>`).join('');
+
+document.getElementById('scale').innerHTML = DATA.scale.map(l =>
+ `<div>${dots(l.level)}<strong>${l.level} · ${esc(l.name)}</strong>${esc(l.desc)}</div>`).join('');
+
+const groups = [...new Set(DATA.changes.map(c => c.group))];
+const filters = [{id: 'all', label: `全部 ${DATA.changes.length}`}]
+ .concat([5,4,3,2,1].map(n => ({id: 's' + n, label: `指数 ${n}（${DATA.changes.filter(c => c.severity === n).length}）`})))
+ .concat([{id: 'feat', label: `新增功能（${DATA.changes.filter(c => c.severity == null).length}）`}]);
+let cur = 'all';
+try { cur = localStorage.getItem('gemo-changes-filter') || 'all'; } catch (e) {}
+if (!filters.some(f => f.id === cur)) cur = 'all';
+
+const nav = document.getElementById('nav');
+const drawNav = () => {
+ nav.innerHTML = filters.map(f => `<button type="button" id="f-${f.id}" data-f="${f.id}" aria-pressed="${f.id === cur}">${esc(f.label)}</button>`).join('');
+};
+const keep = c => cur === 'all' || (cur === 'feat' ? c.severity == null : c.severity === +cur.slice(1));
+
+const card = c => {
+ const ex = c.impact && c.impact.example;
+ return `<article id="${esc(c.id)}">
+  <div class="meta">
+   ${c.severity == null ? '<span class="new">新增</span>' : `<div class="sev">${dots(c.severity)} 错误指数 ${c.severity} · ${esc(DATA.scale.find(l => l.level === c.severity).name)}</div>`}
+   <dl><dt>改动位置 · 原代码</dt><dd class="mono">${esc(c.location.original)}</dd>
+   <dt>改动位置 · 新代码</dt><dd class="mono">${esc(c.location.new)}</dd></dl>
+  </div>
+  <div class="body">
+   <h3>${esc(c.title)}</h3>
+   ${c.error ? `<div class="k">原来的错误</div><p>${esc(c.error)}</p>` : ''}
+   <div class="k">${c.error ? '新的改动' : '内容'}</div><p>${esc(c.fix)}</p>
+   ${(c.impact && (c.impact.text || ex)) ? `<div class="k">影响</div>${c.impact.text ? `<p>${esc(c.impact.text)}</p>` : ''}` : ''}
+   ${ex ? `<div class="ex">
+     <div><span>输入</span><p>${esc(ex.input)}</p></div>
+     <div class="b"><span>修改前</span><p>${esc(ex.before)}</p></div>
+     <div class="a"><span>修改后</span><p>${esc(ex.after)}</p></div></div>` : ''}
+  </div></article>`;
+};
+
+const list = document.getElementById('list');
+const draw = () => {
+ const html = groups.map(g => {
+  const items = DATA.changes.filter(c => c.group === g && keep(c));
+  return items.length ? `<section class="g"><h2>${esc(g)}</h2>${items.map(card).join('')}</section>` : '';
+ }).join('');
+ list.innerHTML = html || '<p class="empty">没有符合条件的改动。</p>';
+};
+
+nav.addEventListener('click', e => {
+ const b = e.target.closest('button[data-f]');
+ if (!b) return;
+ cur = b.dataset.f;
+ try { localStorage.setItem('gemo-changes-filter', cur); } catch (err) {}
+ drawNav(); draw();
+});
+
+document.getElementById('foot').innerHTML = S.footer.map(p => `<p>${esc(p)}</p>`).join('');
+drawNav(); draw();
+}
+</script>
+</body>
+</html>

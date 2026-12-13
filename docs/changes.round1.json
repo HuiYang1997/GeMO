@@ -1,0 +1,759 @@
+{
+ "scale": [
+  {
+   "level": 5,
+   "name": "致命",
+   "desc": "结果错误（输出不被 O 蕴涵或 OWL 文件被误读），论文核心步骤完全失效，或论文自带的例子无法运行"
+  },
+  {
+   "level": 4,
+   "name": "严重",
+   "desc": "丢失 Σ-蕴涵（结果不完整），或在常见输入上崩溃"
+  },
+  {
+   "level": 3,
+   "name": "中等",
+   "desc": "在特定输入上崩溃或输出无效；或为潜伏错误：目前被别的错误掩盖，修好那些错误后就会产生错误结果"
+  },
+  {
+   "level": 2,
+   "name": "轻微",
+   "desc": "健壮性、可用性问题，不影响一般输入的结果"
+  },
+  {
+   "level": 1,
+   "name": "很低",
+   "desc": "效率或可维护性问题"
+  }
+ ],
+ "changes": [
+  {
+   "id": "role-isolation",
+   "group": "算法：角色隔离与角色消去",
+   "title": "角色隔离 D_Σ(O) 从未被计算",
+   "location": {
+    "original": "main.py:352-355, 390-393（rolesInStarModule）",
+    "new": "gemo/pipeline.py · traversalH.main"
+   },
+   "error": "代码从超边的尾部（负文字）收集角色，但角色文字 Q r.D 只出现在头部（正文字），所以收集到的角色集合永远为空。compute_Sr 不会调用 extract_Dr，D_Σ(O) 恒为空，论文 Def. 4 / Thm. 1 的角色隔离 RI_Σ = cl_Σ ∪ D_Σ 只剩下 cl_Σ。",
+   "severity": 5,
+   "fix": "从超边头部收集角色，并去掉签名中的角色（D_Σ 只对 r ∉ Σ 计算）；按名字排序，使结果可复现。",
+   "impact": {
+    "text": "凡是要经过一个被遗忘角色才能得到的 Σ-蕴涵都会丢失，包括论文的主例。该修复需与下面的 r-Rule、D 集合计算等修复一起才完整生效。",
+    "example": {
+     "input": "论文 Example 1（概念改名为 K1…K4 以绕开解析错误）：O = {K1 ⊑ ∃r.∃s.B1 ⊔ ∃r.B2, B1⊓B3 ⊑ ⊥, K2 ⊑ K3 ⊔ ∀s.B3, B4 ⊑ K4, B2 ⊑ B4}，Σ = {K1,K2,K3,K4,r}",
+     "before": "K1 ⊑ ∃r.K4 ⊔ ∃r.⊤（HermiT 预言机：丢失 Σ-蕴涵）",
+     "after": "K1 ⊑ ∃r.(¬K2 ⊔ K3) ⊔ ∃r.K4（与论文 Table 1 一致）"
+    }
+   }
+  },
+  {
+   "id": "r-rule-guard",
+   "group": "算法：角色隔离与角色消去",
+   "title": "r-Rule 的前提判断写反，规则从不触发",
+   "location": {
+    "original": "src/resolution.py:421-424, 481-484",
+    "new": "gemo/resolution.py · subH.r_Res_one_turn"
+   },
+   "error": "注释说要跳过“不是 D1⊓…⊓Dn ⊑ ⊥ 形式”的子句，代码却写成 `if not {尾部中的概念名}: return`，恰好跳过了所有该处理的子句。r-Rule（论文 Fig. 2）因此从不执行，rolE_Σ 退化为直接删除含非 Σ 角色的子句。",
+   "severity": 5,
+   "fix": "只处理“头部为 ⊥ 且尾部全为定义符”的子句（is_definer_clause）；把两种 r-Rule 变体合并为 role_rule_premise_patterns + apply_role_rule。",
+   "impact": {
+    "text": "与上一项共同导致 Example 1 丢失 ∃r.(¬K2⊔K3)。修复后 r-Rule 按论文执行，结论与论文一致。",
+    "example": {
+     "input": "同上（论文 Example 1）",
+     "before": "K1 ⊑ ∃r.K4 ⊔ ∃r.⊤",
+     "after": "K1 ⊑ ∃r.(¬K2 ⊔ K3) ⊔ ∃r.K4"
+    }
+   }
+  },
+  {
+   "id": "dset-saturation",
+   "group": "算法：角色隔离与角色消去",
+   "title": "计算 D 集合时的饱和过程失效且不完全",
+   "location": {
+    "original": "src/resolution.py:618-707（A_res、filterEdges、A_res_new、resolution）",
+    "new": "gemo/resolution.py · subH.resolution / r_Res"
+   },
+   "error": "A_res_new 在头部找定义符（定义符只在尾部），于是跳过所有子句，A-Rule 一次也不做；即使改对，它也只做“线性”归结（新子句只与初始子句归结），并丢弃不含定义符的中间结论，r-Rule 的结论也不回到归结池。论文 Lemma 1 要求对 A-Rule 与 r-Rule 做穷尽饱和，否则会漏掉 D1⊓…⊓Dn ⊑ ⊥。",
+   "severity": 4,
+   "fix": "改为：先用 A-Rule 按 Davis–Putnam 方式逐个消去所有概念名（加入全部归结式后删除含该名的子句），再把 r-Rule 应用到不动点；每轮之后删除被包含的子句。新子句只加入一次（derived_clauses），保证终止。",
+   "impact": {
+    "text": "修复后能找到所有需要的定义符冲突集合。",
+    "example": {
+     "input": "O = {K ⊑ ∃s.B, B ⊑ ⊥}，Σ = {K}",
+     "before": "空结果（丢失 K ⊑ ⊥）",
+     "after": "K ⊑ ⊥"
+    }
+   }
+  },
+  {
+   "id": "dset-filter",
+   "group": "算法：角色隔离与角色消去",
+   "title": "D 集合的筛选条件与论文 Def. 4 不符",
+   "location": {
+    "original": "src/resolution_over_hypergraph_no_preprocessing.py:83-98（get_result）",
+    "new": "gemo/resolution_over_hypergraph.py · resolution.get_result"
+   },
+   "error": "代码要求“至少一个定义符出现在 ∀ 下，且至多一个只出现在 ∀ 下”，也不检查定义符是否属于当前角色 r。Def. 4(i) 的条件是：所有 Di 都出现在 r 之下，且至多一个只出现在 ∃r 之下。原条件会丢弃单元素集合 {D}（∃r.D 且 D 不可满足），以及多个 ∀r 定义符组成的集合。",
+   "severity": 4,
+   "fix": "按 Def. 4(i) 实现：给 get_result 传入角色 r，检查每个 Di 都有 ∃r.Di 或 ∀r.Di，且只出现在 ∃ 下的至多一个。",
+   "impact": {
+    "text": "上一项的例子同样依赖此修复：{D}（∃s.D，D ⊑ ⊥）是单元素集合，被原条件拒绝。",
+    "example": {
+     "input": "O = {K ⊑ ∃s.B, B ⊑ ⊥}，Σ = {K}",
+     "before": "（修好角色收集之后）D 集合 {D} 仍被筛掉 → 空结果",
+     "after": "K ⊑ ⊥"
+    }
+   }
+  },
+  {
+   "id": "extract-dr-module",
+   "group": "算法：角色隔离与角色消去",
+   "title": "extract_Dr 调用局部模块时参数用错",
+   "location": {
+    "original": "src/resolution_over_hypergraph_no_preprocessing.py:42",
+    "new": "gemo/resolution_over_hypergraph.py · resolution.extract_Dr"
+   },
+   "error": "star_module(sig_r, sig_c) 被调用为 star_module(边编号集合, 定义符)，边编号被当作角色名写入签名，模块从整个本体计算且不与 Σ 的星模块求交，可能包含星模块之外的边；Horn 编码随后断言失败。（原代码中因第一项错误而不会执行到。）",
+   "severity": 3,
+   "fix": "Pe = star_module(∅, 该角色下的定义符) ∩ Σ 的星模块。",
+   "impact": {
+    "text": "潜伏崩溃：修好角色隔离后，凡是有非 Σ 角色的本体都可能在这里触发 AssertionError。修复后不再出现。",
+    "example": {
+     "input": "任何含非 Σ 角色、且该角色的定义符模块超出 Σ 星模块的本体",
+     "before": "（修复第一项后）AssertionError: item in self.clauses or item in self.answer_literals",
+     "after": "正常计算"
+    }
+   }
+  },
+  {
+   "id": "r-rule-forall",
+   "group": "算法：角色隔离与角色消去",
+   "title": "r-Rule 的 ∀ 变体找不到 ∃ 前提，且结论会多删文字（不可靠）",
+   "location": {
+    "original": "src/resolution.py:418-476（r_Res_one_turn_forall）",
+    "new": "gemo/resolution.py · subH.role_rule_premise_patterns"
+   },
+   "error": "K_D = ¬D2⊔…⊔¬Dn 的变体需要任意一个 C1 ⊔ ∃r.D1 作为前提。代码只在“作为节点出现的定义符”中找 ∃r.D1，而在 cl_Σ 中这些定义符通常不是节点，所以永远找不到；找到时，结论把该子句里所有 ∃ 文字和所有含 r 的文字都删掉，而不是只删被归结的那一个，结论比 O 蕴涵的更强。代码还直接修改了 halp 返回的尾部集合。",
+   "severity": 4,
+   "fix": "直接遍历所有 ∃r.X 节点作为第一个前提；结论只删去被归结的那个文字；所有集合均为副本。",
+   "impact": {
+    "text": "r 的 ∃ 前提来自 K 的公理，∀ 前提来自 K2 的公理，K_D = ¬D_B（B ⊑ ⊥）。",
+    "example": {
+     "input": "O = {K ⊑ ∃r.X ⊔ ∃t.Y, K2 ⊑ ∀r.B, B ⊑ ⊥}，Σ = {K, K2, Y, t}（r ∉ Σ）",
+     "before": "原代码：空结果；只打开 r-Rule 时按原结论构造会得到 K ⊓ K2 ⊑ ⊥（丢掉 ∃t.Y，不被 O 蕴涵）",
+     "after": "K ⊓ K2 ⊑ ∃t.Y"
+    }
+   }
+  },
+  {
+   "id": "r-rule-fixpoint",
+   "group": "算法：角色隔离与角色消去",
+   "title": "角色消去只做一轮，且只用新加入的 D 集合",
+   "location": {
+    "original": "main.py:238-272（step_r_Res）、src/resolution.py:606-616（r_Res）",
+    "new": "gemo/pipeline.py · step_r_Res；gemo/resolution.py · subH.r_Res"
+   },
+   "error": "r-Rule 只对本次新加入的 ¬D1⊔…⊔¬Dn 子句做一轮：cl_Σ 中已有的同形子句不参与；结论中若还有其他非 Σ 角色的文字，也不会再被消去，随后整条子句被删除。",
+   "severity": 3,
+   "fix": "r_Res 对所有 ¬D1⊔…⊔¬Dn 子句反复应用 r-Rule 直到没有新子句；D_Σ 中定义符仍可能出现在结果里的子句予以保留（与 renew_subH 的条件一致）。",
+   "impact": {
+    "text": "r-Rule 的结论还含有其他非 Σ 角色时，这些角色也会被继续消去，而不是连同结论一起被删除。",
+    "example": null
+   }
+  },
+  {
+   "id": "cond-elim-guard",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "conD-Elim 的前提判断写反，随后又删掉了所有 ¬D1⊔…⊔¬Dn",
+   "location": {
+    "original": "src/resolution.py:567-573（D_Elim_for_e）、main.py:293-323（D_ELim）",
+    "new": "gemo/resolution.py · subH.D_Elim_for_e"
+   },
+   "error": "与 r-Rule 相同的写反条件，使 conD-Elim（论文 Fig. 3，优化 Op1）从不触发；D_ELim 随后把所有 ¬D1⊔…⊔¬Dn 子句删掉，D-Prop 再把这些 D 当作 ⊤，依赖“D1⊓…⊓Dn 不可满足”的结论全部丢失。",
+   "severity": 5,
+   "fix": "条件改为只处理“头部为 ⊥ 且尾部全为定义符”的子句；前提组合由 apply_role_rule 统一生成。",
+   "impact": {
+    "text": "论文 Example 8 原本输出为空。",
+    "example": {
+     "input": "论文 Example 8（概念改名为 K, K1）：O = {K ⊑ ∀r.∃s.B1, K1 ⊑ ∀r.∀s.B2, B1⊓B2 ⊑ ⊥}，Σ = {K, K1, r}",
+     "before": "空本体（预言机：丢失 13 条抽样 Σ-蕴涵）",
+     "after": "K ⊓ K1 ⊑ ∀r.⊥（与论文一致）"
+    }
+   }
+  },
+  {
+   "id": "cond-elim-forall-bottom",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "conD-Elim 的全 ∀ 分支丢掉了 ∀r.⊥（不可靠）",
+   "location": {
+    "original": "src/resolution.py:534-565（apply_D_rule）、592-601；main.py:325-329（D_prop 的断言）",
+    "new": "gemo/resolution.py · subH.D_Elim_for_e；gemo/pipeline.py · D_prop"
+   },
+   "error": "Fig. 3 的结论是 C1⊔…⊔Cn⊔Qr.⊥。∃r.⊥ = ⊥ 可以省略，但 ∀r.⊥ 不是 ⊥。代码对 ∀ 分支同样直接省略，得到的结论比 O 蕴涵的更强。若在结论中加入该文字，D_prop 中“所有字符串节点都是定义符”的断言又会崩溃。",
+   "severity": 5,
+   "fix": "全 ∀ 分支在结论中加入文字 (all <r> owl:Nothing)；D_prop 跳过非定义符的字符串节点。",
+   "impact": {
+    "text": "潜伏的不可靠：只修上一项而不修这里，Example 8 会得到 K ⊓ K1 ⊑ ⊥。但一个没有 r-后继的个体同时属于 K 和 K1，所以这条公理不被 O 蕴涵。",
+    "example": {
+     "input": "论文 Example 8",
+     "before": "（只修守卫时）K ⊓ K1 ⊑ ⊥（不可靠）",
+     "after": "K ⊓ K1 ⊑ ∀r.⊥"
+    }
+   }
+  },
+  {
+   "id": "canonical-clauses",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "推导出的子句没有规范化 ⊤/⊥，重言式触发断言",
+   "location": {
+    "original": "src/resolution.py:66-117（combine_two_edge_by_A）、450-467、504-523、540-563、405-416（smaller）；src/Hypergraph_ont.py:286-290、351-352",
+    "new": "gemo/resolution.py · subH.canon_clause / add_derived_clause / smaller"
+   },
+   "error": "规则结论可能出现：空头部（输出为 ⊑ owl:Thing，蕴涵丢失）；尾部同时含 ⊤ 和其他概念（edges2axiom 只要尾部含 ⊤ 就把整个左边写成 owl:Thing，结论变强，不可靠）；重言式（assert 直接崩溃）。包含关系判断 smaller() 也依赖这些不规范形式。",
+   "severity": 4,
+   "fix": "所有规则结论经 canon_clause 规范化：尾部去掉 ⊤（空则为 {⊤}），头部去掉 ⊥（空则为 {⊥}），重言式丢弃；smaller() 按去掉中性元后的集合比较；edges2axiom 同样处理。",
+   "impact": {
+    "text": "保证所有派生子句写出的公理与推导出的子句逻辑上一致。",
+    "example": {
+     "input": "O = {⊤ ⊑ ∃r.B1, K ⊑ L ⊔ ∀r.B2, B1⊓B2 ⊑ ⊥}，Σ = {K, L}",
+     "before": "原代码：空结果；只打开 r-Rule 时，结论的尾部为 {⊤, K}，被写成 ⊤ ⊑ L（不可靠）",
+     "after": "K ⊑ L"
+    }
+   }
+  },
+  {
+   "id": "unfold-bottom",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "子句 ¬D（D ⊑ ⊥）在展开 C_D 时被当成 ⊤",
+   "location": {
+    "original": "src/Hypergraph_ont.py:447-449（unfold_D）、src/resolution.py:805-807（split_nodes）",
+    "new": "gemo/hypergraph_ont.py · unfold_D；gemo/resolution.py · split_nodes"
+   },
+   "error": "Ont2clauses 对 ∀s.⊥ 等填充生成单元子句 [-_Dk]。展开时空析取被跳过，C_Dk 变成 owl:Thing 而不是 owl:Nothing，并传给上层定义符。按 Thm. 4 替换剩余定义符时，若 C_D 出现在左边，公理会变强。",
+   "severity": 3,
+   "fix": "空析取记为 owl:Nothing。",
+   "impact": {
+    "text": "潜伏的不可靠（原代码中多被 Op1 的错误掩盖）。",
+    "example": {
+     "input": "K ⊑ ∃r.(B ⊓ ∀s.⊥) 中 ∃r 的定义符 D 在 gm* 中按 Thm. 4 被替换",
+     "before": "C_D = B ⊓ ∀s.⊤",
+     "after": "C_D = B ⊓ ∀s.⊥"
+    }
+   }
+  },
+  {
+   "id": "redundancy-timeout",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "冗余删除用线程超时强行中断",
+   "location": {
+    "original": "src/resolution.py:138-149（@func_set_timeout(10) deleteRedundantEdges）",
+    "new": "gemo/resolution.py · subH.deleteRedundantEdges(time_budget)"
+   },
+   "error": "删除被包含的子句只是优化，却用 func_timeout 限制为 10 秒。超时时，内部线程被异步异常打断，可能停在修改超图的中途；外层的 func_timeout 又把这个超时静默吞掉，调用者无从得知删除只做了一部分。",
+   "severity": 2,
+   "fix": "改为时间预算：只在处理完一个节点之后检查时间，超过预算就停止删除，保留其余子句，并记录日志。",
+   "impact": {
+    "text": "超图不会在修改中途被打断；冗余删除总在一致的状态下停止。",
+    "example": null
+   }
+  },
+  {
+   "id": "shared-definers",
+   "group": "算法：角色隔离与角色消去",
+   "title": "同一个定义符出现在多个角色限制中，cl_Σ(O) 选错子句",
+   "location": {
+    "original": "src/Hypergraph_ont.py:96-123（load）与 main.py:176-216（Rol_D_*、renew_subH）",
+    "new": "gemo/hypergraph_ont.py · split_shared_definers（在 load 中调用）"
+   },
+   "error": "论文假定每个定义符 D 只出现在一个文字 Q r.D 中；Ont2clauses 对相同的子概念复用同一个定义符（随机测试中约三分之一的本体如此），例如 D 同时出现在 ∀r1.D（r1 ∈ Σ）与 ∃r2.D（r2 ∉ Σ）之下。renew_subH 因为其中一个出现不在 Σ 中，就把 D 的定义子句 ¬D ⊔ C 全部删掉，于是经由 r1 的 Σ-蕴涵丢失。",
+   "severity": 4,
+   "fix": "读入子句后拆分共享的定义符。D 的出现按“上下文”分组（文字 Q r.D 本身，以及所在子句中的父定义符）：同一次出现被 CNF 展开成的几条子句属于同一组，共用一个定义符；其余每组换成新的定义符 D'，并为 D' 复制所有含 ¬D 的子句；重复到没有共享为止。拆分前先检查定义符依赖无环（有环时给出明确错误），保证终止。",
+   "impact": {
+    "text": "这是其他错误全部修复之后，随机测试中仍会丢失 Σ-蕴涵的唯一一类情形（由独立复核发现）。",
+    "example": {
+     "input": "随机用例 rem58（Ont2clauses 把同一定义符用在 Σ 内外两个角色之下）",
+     "before": "⊤ ⊑ C2 ⊔ ∃r1.⊤ 等（丢失 ⊤ ⊑ C2 ⊔ ∃r1.C4 等 Σ-蕴涵）",
+     "after": "预言机：可靠、无丢失"
+    }
+   }
+  },
+  {
+   "id": "name-clash",
+   "group": "输入与输出",
+   "title": "类名形如 _D1 或 Er._D1 时被当成定义符或角色文字",
+   "location": {
+    "original": "src/Hypergraph_ont.py:53-80（load_one_line，按文本识别定义符）",
+    "new": "gemo/api.py · escape_clashing_names；java/GemoTools.java · escape"
+   },
+   "error": "Ont2clauses 用同一种文本格式输出类名、它自己的定义符（_D1）和角色文字（Er._D1）。如果本体里有相对 IRI 为 _D1 的类，它和某个定义符会变成同一个记号，两者被合并：结果不被 O 蕴涵，或出现无限递归、ValueError 崩溃。",
+   "severity": 5,
+   "fix": "规范化之前，用 OWL API 把这类类名改成 urn:gemo:escaped:N（N 选成本体及其导入闭包中都没用过的 IRI，保证一一对应），在改名后的副本（导入闭包展平）上计算，最后把 gm*、gm、dm 中的名字换回原名；签名文件中的原名也随之映射，同名的角色不受影响。",
+   "impact": {
+    "text": "只影响使用这类相对 IRI 的本体（独立复核的模糊测试发现），此类输入现在能得到正确结果。",
+    "example": {
+     "input": "O = {A ⊑ ∃r.B, C ⊑ ∀r._D1, _D1 ⊑ F}，Σ = {A, C, F, r}",
+     "before": "A ⊑ ∃r.F（不被 O 蕴涵，不可靠）",
+     "after": "A ⊑ ∃r.⊤，C ⊑ ∀r.F（预言机：可靠、无丢失）"
+    }
+   }
+  },
+  {
+   "id": "unicode-strip",
+   "group": "输入与输出",
+   "title": "解析子句时 strip() 删掉了 IRI 中的 Unicode 空白",
+   "location": {
+    "original": "src/Hypergraph_ont.py:58（load_one_line 中 element.strip()）",
+    "new": "gemo/hypergraph_ont.py · load_one_line（只去掉 ASCII 分隔符）；gemo/pipeline.py · load_signature"
+   },
+   "error": "Python 的 str.strip() 会去掉 U+00A0 等 Unicode 空白，而它们可以合法地出现在 IRI 中。于是 <http://e/A > 与 <http://e/A> 被合并成同一个概念。签名文件同样按任意空白切分，且没有处理 UTF-8 BOM。",
+   "severity": 5,
+   "fix": "子句只去掉格式本身使用的 ASCII 空格、制表符和换行；签名文件以 utf-8-sig 读入，只在 ASCII 空格、制表符、换页符处切分。插件与 HermiT 预言机使用相同的切分规则。",
+   "impact": {
+    "text": "只影响 IRI 中含 U+00A0 等字符或带 BOM 的签名文件，这类输入现在结果正确。",
+    "example": {
+     "input": "O = {A  ⊑ B, A ⊑ C}（第一个类名末尾是 U+00A0），Σ = {A, B, C}",
+     "before": "gm* 含 A ⊑ B（不被 O 蕴涵，不可靠）",
+     "after": "两个类保持不同，预言机：可靠、无丢失"
+    }
+   }
+  },
+  {
+   "id": "encodings",
+   "group": "输入与输出",
+   "title": "中间文件的编码取决于系统区域设置",
+   "location": {
+    "original": "src/Hypergraph_ont.py、main.py 中所有 open(...)（未指定编码）",
+    "new": "gemo/ 中所有文本读写（encoding='utf-8'）；run_java（-Dfile.encoding=UTF-8）"
+   },
+   "error": "Java 以 UTF-8 写子句文件，Python 按系统默认编码读。在非 UTF-8 的区域设置下（如 Windows 的 cp1252、Linux 的 C locale），含非 ASCII 字符的名字会被读错：要么 UnicodeDecodeError 崩溃，要么名字变形，签名中的名字被当成“不在本体中”而忽略。",
+   "severity": 4,
+   "fix": "所有中间文件一律以 UTF-8 读写，Java 进程也显式使用 UTF-8。",
+   "impact": {
+    "text": "",
+    "example": {
+     "input": "O = {A ⊑ ∃r.Café}，Σ = {A, Café, r}，在 cp1252 区域设置下运行",
+     "before": "警告“Café 被忽略”，gm* = A ⊑ ∃r.⊤（丢失 A ⊑ ∃r.Café）；C locale 下 UnicodeDecodeError",
+     "after": "A ⊑ ∃r.Café"
+    }
+   }
+  },
+  {
+   "id": "cd-blowup",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "C_D 被提前完整展开，可能耗尽内存",
+   "location": {
+    "original": "src/Hypergraph_ont.py:406-450（unfold_D，递归并在构造时展开所有 C_D）",
+    "new": "gemo/hypergraph_ont.py · unfold_D / LazyCD；gemo/resolution.py · get_conjunct_tail_for_one_D"
+   },
+   "error": "构造超图时就为每个定义符递归地拼出完整的 C_D 字符串。Ont2clauses 把一个子概念分配到父定义符的许多 CNF 子句中，于是 C_D 的长度随嵌套深度指数增长，而这些字符串大多根本用不到；递归在定义符链很深时还会超出 Python 的递归深度。",
+   "severity": 3,
+   "fix": "unfold_D 改为非递归，只记录结构和长度；C_D 在第一次需要时才渲染，并把所有子句共有的析取项提出来（(C ⊔ E1) ⊓ … ⊓ (C ⊔ En) 写成 C ⊔ (E1 ⊓ … ⊓ En)），D-Prop 同样处理；dm 的匹配改用 C_D 的结构键，不再渲染字符串。",
+   "impact": {
+    "text": "只改变 C_D 的写法（逻辑等价），结果的长度可能变小。",
+    "example": {
+     "input": "一条公理 A ⊑ ∀r.(P ⊓ Q ⊔ ∀r.(P ⊓ Q ⊔ …))，嵌套 23 层，Σ = {A}",
+     "before": "4.6 GB 内存，层数每加 1 翻倍；另一族输入在 8 GB 限制下 MemoryError",
+     "after": "嵌套 30 层：约 3 s、120 MB，结果不变"
+    }
+   }
+  },
+  {
+   "id": "redundant-output",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "gm* 中残留可删除的子句",
+   "location": {
+    "original": "main.py（step_A_Res 之后、D_prop 之后）；src/resolution.py · deleteRedundantEdges",
+    "new": "gemo/pipeline.py · delete_unreferenced_definers、main；gemo/resolution.py · deleteRedundantEdges"
+   },
+   "error": "三处与论文不符，都只让结果变大、不影响正确性：(1) 概念遗忘后，已经没有任何 Q r.D 的定义符 D，其子句 ¬D ⊔ C 没有被删除（论文 Def. 6 第 2 步删除它们），还挡住了 D-Prop；(2) Op1/Op2 之后没有再删除被包含的子句（Thm. 5 最后要求执行 Thm. 4 的步骤）；(3) 包含删除没有比较尾部为空的子句 ⊤ ⊑ C（论文 5.2 节正好提到这种情况）。",
+   "severity": 1,
+   "fix": "遗忘之后反复删除未被引用的定义符的子句；Op1/Op2 之后再做一次包含删除；包含删除也使用 ⊤ ⊑ C（但不在角色隔离的子超图中使用 ⊤ ⊑ ⊥，否则会删掉要导出的 ¬D1 ⊔ … ⊔ ¬Dn）。",
+   "impact": {
+    "text": "gm* 和 gm 更小，与论文一致。",
+    "example": {
+     "input": "O = {A ⊑ ∃r.B, B ⊑ ⊥}，Σ = {A, r}",
+     "before": "gm* = {A ⊑ ⊥, A ⊑ ∃r.⊤}",
+     "after": "gm* = {A ⊑ ⊥}"
+    }
+   }
+  },
+  {
+   "id": "length-stats",
+   "group": "输入与输出",
+   "title": "统计的模块长度不准确",
+   "location": {
+    "original": "src/Hypergraph_ont.py · getedgelength（子串判断 'owl:Thing' in n）",
+    "new": "gemo/hypergraph_ont.py · rendered_length / getedgelength"
+   },
+   "error": "长度按子串计数：一个文字中多次出现的 owl:Thing 只计 1 次，IRI 中含“owl:Thing”字样时又被多计；插件状态栏读取了不存在的字段，从不显示 gm* 的大小。",
+   "severity": 1,
+   "fix": "按记号计数：每个 <IRI> 计 1，IRI 之外的每个 owl:Thing/owl:Nothing 计 1；插件读取 gm_star.clauses。",
+   "impact": {
+    "text": "只影响报告的统计数字。",
+    "example": {
+     "input": "gm* = A ⊑ ∃r.(∃s.⊤ ⊓ ∃t.⊤)",
+     "before": "长度 5",
+     "after": "长度 6"
+    }
+   }
+  },
+  {
+   "id": "r-rule-blowup",
+   "group": "算法：定义符消去（Op1/Op2）",
+   "title": "规则前提组合的笛卡儿积爆炸",
+   "location": {
+    "original": "src/resolution.py:444-475、500-531、536-565（product(*candidate_edges)）",
+    "new": "gemo/resolution.py · subH.apply_role_rule"
+   },
+   "error": "r-Rule/conD-Elim 对每个文字的候选子句做完整笛卡儿积，再逐个生成结论。规则一旦按论文生效，小本体也会生成数百万个中间结论。",
+   "severity": 3,
+   "fix": "逐个前提构造部分结论，相同的部分结论合并，重言式立即剪掉；部分结论之间也只保留包含意义下极小的那些；新结论（包括部分结论）若被已有子句包含就不再加入（前向包含删除：加入更多前提只会增加文字，所以由它得到的所有结论都被同一子句包含，不影响完全性）。另外，D_Σ 只为出现在 cl_Σ(O) 中的角色文字计算（论文 Def. 4(i)），不再枚举不可能用上的冲突集合。",
+   "impact": {
+    "text": "随机测试 case11 只有 15 个子句。前向包含删除还消除了一个依赖 Python 哈希种子的爆炸：同一输入在不同种子下用时从 2 s 到 285 s 不等。",
+    "example": {
+     "input": "随机本体 gen1/case11（15 个子句）；以及 4 条公理的 slow4（由 gen1/case23 化简得到）",
+     "before": "case11：按原来的笛卡儿积方式构造（规则生效后）> 300 s 超时；slow4：一步 r-Rule 生成约 11 000 条冗余子句，128–285 s",
+     "after": "case11：0.4 s；slow4：任何种子下约 2.5 s，结果不变；按 GPT 复核构造的指数族（n 个 ∀ 前提、n 对互斥填充概念）n = 30 时约 2 s"
+    }
+   }
+  },
+  {
+   "id": "dm-output",
+   "group": "演绎模块 dm",
+   "title": "演绎模块从未输出",
+   "location": {
+    "original": "main.py:429-435",
+    "new": "gemo/deductive.py、gemo/api.py；java/GemoTools.java（split-normalise）"
+   },
+   "error": "代码只打印 “length of Deductive module: N”。追踪到的是 cl(O) 的子句编号，没有映射回 O 的公理，用户拿不到 dm（论文 Thm. 6）。",
+   "severity": 4,
+   "fix": "把 O（含导入闭包）拆成单条公理，逐条标准化；追踪到的顶层子句按 C_D 的结构键映射回产生它的公理，输出 dm ⊆ O（--deductive-module FILE），公理连同注释原样输出；共享定义符时只沿推导中实际用到的父子句回溯，不会带入无关公理。",
+   "impact": {
+    "text": "论文的第三种输出现在可以得到，并由预言机检查 dm ⊆ O 且 dm 保留全部 Σ-蕴涵。",
+    "example": {
+     "input": "论文 Example 1",
+     "before": "只打印 length of Deductive module: 10",
+     "after": "dm.owl：O 的全部 5 条公理"
+    }
+   }
+  },
+  {
+   "id": "horn-premises",
+   "group": "演绎模块 dm",
+   "title": "r-Rule 和 conD-Elim 的 Horn 编码缺少 ¬D1⊔…⊔¬Dn 前提",
+   "location": {
+    "original": "src/resolution.py:453、505-510、539-563",
+    "new": "gemo/resolution.py · subH.apply_role_rule"
+   },
+   "error": "Thm. 6 要求记录每个推理的全部前提。这两个规则只记录了含 Qr.D 的前提，没有记录 ¬D1⊔…⊔¬Dn，推出该冲突的公理（例如 B1⊓B3 ⊑ ⊥）就追踪不到，dm 不再保留 Σ-蕴涵。",
+   "severity": 4,
+   "fix": "把 ¬D1⊔…⊔¬Dn 作为每次应用的第一个前提记录。",
+   "impact": {
+    "text": "",
+    "example": {
+     "input": "论文 Example 1",
+     "before": "（启用规则后）dm 缺少推出冲突 ¬D1⊔¬D3 的公理 B1⊓B3 ⊑ ⊥，dm 不再蕴涵 gm*",
+     "after": "dm 含全部 5 条公理，并蕴涵 gm*"
+    }
+   }
+  },
+  {
+   "id": "horn-namespace",
+   "group": "演绎模块 dm",
+   "title": "不同角色的 Horn 原子编号冲突",
+   "location": {
+    "original": "src/resolution_over_hypergraph_no_preprocessing.py:35、56、97",
+    "new": "gemo/resolution_over_hypergraph.py · extract_Dr（命名空间 pre[r]）"
+   },
+   "error": "每个角色新建一个子超图，halp 的边编号都从 e1 开始，但 Horn 编码共用前缀 'pre:'。不同角色的 pre:e1 被当成同一个原子，搜索可能用错误的子句“证明”一个 D 集合。",
+   "severity": 4,
+   "fix": "每个角色使用自己的命名空间 pre[r]:eN。",
+   "impact": {
+    "text": "多个非 Σ 角色时，dm 可能漏掉真正需要的公理；修复后追踪结果正确。",
+    "example": {
+     "input": "含两个非 Σ 角色 s、t 的本体",
+     "before": "pre:e1 同时表示 s 的子句和 t 的子句",
+     "after": "pre[s]:e1 与 pre[t]:e1 互不相干"
+    }
+   }
+  },
+  {
+   "id": "horn-search",
+   "group": "演绎模块 dm",
+   "title": "Horn 搜索是递归的",
+   "location": {
+    "original": "src/horn_encoding.py:60-129（search、search_all）",
+    "new": "gemo/horn_encoding.py · _resolve_all"
+   },
+   "error": "每一步推导占用一层 Python 递归，长推导链会触发 RecursionError；失败的子搜索不缓存，最坏情况为指数时间。",
+   "severity": 2,
+   "fix": "改为迭代：按原子首次记录的顺序（其前提都更早记录）给每个原子一个推导，再迭代地换成更小的推导。",
+   "impact": {
+    "text": "",
+    "example": {
+     "input": "5000 步的推导链（tests/test_examples.py）",
+     "before": "RecursionError",
+     "after": "立即得到 {c}，并选中更小的推导"
+    }
+   }
+  },
+  {
+   "id": "minimal-dsets",
+   "group": "演绎模块 dm",
+   "title": "去除非极小 D 集合的函数什么也不删",
+   "location": {
+    "original": "src/resolution_over_hypergraph_no_preprocessing.py:111-124",
+    "new": "gemo/resolution_over_hypergraph.py · delete_redundant_conjunct"
+   },
+   "error": "按长度排序后检查 e_i ⊆ e_j（j < i），只有两者相等时才成立，所以超集从不被删除。",
+   "severity": 1,
+   "fix": "保留极小集合：若某个已保留的集合是当前集合的子集，就丢弃当前集合。",
+   "impact": {
+    "text": "只影响效率：超集带来的 r-Rule 结论都被更小集合的结论包含。",
+    "example": null
+   }
+  },
+  {
+   "id": "parse-concept-AE",
+   "group": "输入与输出",
+   "title": "以 A 或 E 开头的概念名被当成角色限制",
+   "location": {
+    "original": "src/Hypergraph_ont.py:53-80（load_one_line）",
+    "new": "gemo/hypergraph_ont.py · load_one_line（正则 _ROLE_LITERAL）"
+   },
+   "error": "仅凭文字第二个字符是 E 或 A 就判定为 Q r.D，于是 A1、Animal、Event 等概念名被误解析：ValueError、断言失败，或得到一个错误的 ∀''.Dog 文字。",
+   "severity": 5,
+   "fix": "用锚定的正则 ^([EA])(.+)\\.(_D[0-9]+)$ 识别角色文字，其他都是概念名；空子句、空行、owl:Thing/owl:Nothing 也正确处理。",
+   "impact": {
+    "text": "论文自己的例子都用 A、A1… 命名，原代码无法运行。",
+    "example": {
+     "input": "论文 Example 1 原文件（A1…A4）",
+     "before": "崩溃：ValueError: substring not found",
+     "after": "A1 ⊑ ∃r.(¬A2 ⊔ A3) ⊔ ∃r.A4"
+    }
+   }
+  },
+  {
+   "id": "parse-role-DEA",
+   "group": "输入与输出",
+   "title": "以 D、E、A 开头的角色名无法识别",
+   "location": {
+    "original": "src/Hypergraph_ont.py:72、125-161（get_role、get_concept 等）",
+    "new": "gemo/hypergraph_ont.py · get_role_id / role_name"
+   },
+   "error": "Q r.D 以无类型的 frozenset {Q, r, D} 存储，再按首字母区分各部分。角色 Eats、Drives、Ahas 的 get_role 返回 None，于是被当作“不在 Σ 中”删掉。",
+   "severity": 4,
+   "fix": "角色在读入时映射为内部编号 r1、r2…（不会与 E/A/D<n> 冲突），输出时映射回原名。",
+   "impact": {
+    "text": "",
+    "example": {
+     "input": "O = {K ⊑ ∃Eats.B, B ⊑ L}，Σ = {K, L, Eats}",
+     "before": "空结果（丢失 K ⊑ ∃Eats.L）",
+     "after": "K ⊑ ∃Eats.L"
+    }
+   }
+  },
+  {
+   "id": "star-module-header",
+   "group": "输入与输出",
+   "title": "局部模块的签名文件头写错，Σ 中的角色全部丢失",
+   "location": {
+    "original": "src/Hypergraph_ont.py:388、391（star_module）",
+    "new": "gemo/hypergraph_ont.py · star_module"
+   },
+   "error": "写出的是 “concepts[” 与 “roles[”，而 locality-module.jar 只识别带空格的 “concepts [” 与 “roles [”。于是所有角色名都被当作类名，星模块总是按“没有角色”的签名计算，含 ∀r.C 等的公理被当作局部公理丢掉。",
+   "severity": 5,
+   "fix": "改为 “concepts [” / “roles [”。另外核对过：改正后，60 个随机用例上该 jar 的模块与 OWL API 5 SyntacticLocalityModuleExtractor（STAR）完全相同。",
+   "impact": {
+    "text": "这是原代码在随机测试中丢失 Σ-蕴涵的主要原因（约 10 个用例中的 8 个）。",
+    "example": {
+     "input": "O = {K ⊑ ∀r.B, B ⊑ L}，Σ = {K, L, r}",
+     "before": "空结果（丢失 K ⊑ ∀r.L）",
+     "after": "K ⊑ ∀r.L"
+    }
+   }
+  },
+  {
+   "id": "owl-rendering",
+   "group": "输入与输出",
+   "title": "保留定义符时 gm* 写出无效的 OWL",
+   "location": {
+    "original": "src/Hypergraph_ont.py:297-331（edges2axiom）、425-445（unfold_D）",
+    "new": "gemo/hypergraph_ont.py · render_concept / edges2axiom / unfold_D"
+   },
+   "error": "展开 C_D 时名字没有加 <>，写公理时又把整个复杂概念包进 <…>，出现 <ObjectIntersectionOf(…)>、ObjectComplementOf(http://…)、<owl:Thing> 等。OWL API 要么拒绝读入，要么把 <…> 当成一个新的类名，后者会改变语义，导致不可靠。",
+   "severity": 5,
+   "fix": "由 render_concept 统一渲染：原子名加 <>，复杂概念与 owl:Thing/owl:Nothing 不再包裹。",
+   "impact": {
+    "text": "原代码在 60 个随机用例中有 6 个输出无法解析（case13、28、30、53、55、59），修复后为 0。",
+    "example": {
+     "input": "随机用例 gen1/case28",
+     "before": "SubClassOf(<#C2> ObjectSomeValuesFrom(<#r1> <ObjectIntersectionOf(ObjectAllValuesFrom(#r0 #C2) #C1 ObjectComplementOf(#C0))>))（OWL API 无法解析）",
+     "after": "合法的 OWL，HermiT 检查可靠且不丢失 Σ-蕴涵"
+    }
+   }
+  },
+  {
+   "id": "tautology-definer",
+   "group": "输入与输出",
+   "title": "重言子句登记了定义符，导致 “No such node exists” 崩溃",
+   "location": {
+    "original": "src/Hypergraph_ont.py:71-77、114-116、200-202",
+    "new": "gemo/hypergraph_ont.py · load / traverse_backward；gemo/pipeline.py、resolution_over_hypergraph.py（D2QrD.get）"
+   },
+   "error": "load_one_line 在判断子句是否为重言式之前就登记了 D → Q r.D，重言式随后被丢弃，节点从未加入超图；traverse_backward 走到这里时 halp 报错。没有任何 Q r.D 的“孤儿”定义符还会触发断言。",
+   "severity": 4,
+   "fix": "只为实际加入的子句登记；遍历时对不存在的条目使用 .get(D, ())。",
+   "impact": {
+    "text": "原代码在 60 个随机用例中有 3 个因此崩溃（case10、20、52）。",
+    "example": {
+     "input": "O = {K ⊑ K ⊔ ∃r.B, B ⊑ L, L ⊑ ⊥, M ⊑ L}，Σ = {K, L, r}",
+     "before": "崩溃：ValueError: No such node exists.",
+     "after": "L ⊑ ⊥"
+    }
+   }
+  },
+  {
+   "id": "module-readback",
+   "group": "输入与输出",
+   "title": "按原文匹配模块中的公理，操作数顺序不同就崩溃",
+   "location": {
+    "original": "src/Hypergraph_ont.py:261-262、346-349、373、401-403",
+    "new": "gemo/hypergraph_ont.py · canonical_axiom"
+   },
+   "error": "jar 输出的公理由 OWL API 排序操作数，Python 写出的公理按字符串排序，两者不一致时 axiom2e_id[line] 抛 KeyError。",
+   "severity": 3,
+   "fix": "两边都转成与顺序无关的规范形式（ObjectUnionOf 等的操作数视为集合）再匹配；出现未知公理时给出明确错误。",
+   "impact": {
+    "text": "",
+    "example": {
+     "input": "O = {K ⊑ ∃<http://x.org/ab>.L ⊔ ∃<http://x.org/a/b#r>.L}，Σ = {K, L, 两个角色}",
+     "before": "崩溃：KeyError: 'SubClassOf(<1> ObjectUnionOf(…))'",
+     "after": "K ⊑ ∃a/b#r.L ⊔ ∃ab.L"
+    }
+   }
+  },
+  {
+   "id": "signature-file",
+   "group": "输入与输出",
+   "title": "签名文件的读取",
+   "location": {
+    "original": "main.py:440-448（load_signature）；src/resolution.py:153（assert signature_c）",
+    "new": "gemo/pipeline.py · load_signature；gemo/resolution.py · forget_new"
+   },
+   "error": "用 [:-1] 去掉“换行符”：文件末尾没有换行时最后一个名字少一个字符，而角色不做校验，于是悄悄从 Σ 中消失；空行、多余空格、O 中没有的名字都抛 KeyError；只有角色的签名触发断言。",
+   "severity": 4,
+   "fix": "按行切分、按空白分词；名字可带 <>；O 中没有的名字忽略并报告；概念签名可以为空。",
+   "impact": {
+    "text": "",
+    "example": {
+     "input": "O = {K ⊑ ∃r.B, B ⊑ L}，签名文件 “K L⏎r”（末尾无换行）",
+     "before": "角色变成 ''，空结果（丢失 K ⊑ ∃r.L）；签名含 Zebra 时 KeyError: 'Zebra'；签名只有角色 r 时 KeyError: ''",
+     "after": "K ⊑ ∃r.L；Zebra 被忽略并给出警告；只含角色时输出 ⊤ ⊑ ∃r.⊤"
+    }
+   }
+  },
+  {
+   "id": "paths-workspace",
+   "group": "输入与输出",
+   "title": "路径、缓存与临时文件",
+   "location": {
+    "original": "main.py:452-470；src/Hypergraph_ont.py:360-404（固定的相对路径、os.system）",
+    "new": "gemo/api.py · compute_general_module（每次运行独立的临时工作目录）"
+   },
+   "error": "子句缓存只按文件名区分：修改本体后重跑仍用旧子句，结果可能不被新本体蕴涵（不可靠）；绝对路径时缓存路径等于输入文件本身，OWL 文件被当成子句解析；子目录与工作目录不对时崩溃；locality_module/ 下的文件被所有运行共用，并发运行互相覆盖；Java 的错误被 os.system 忽略。",
+   "severity": 4,
+   "fix": "每次运行使用独立的临时工作目录（指定 --keep-workspace DIR 时也在 DIR 下新建 run-* 子目录，因此不会读到上一次的文件，也不会覆盖输入），不再缓存；jar 路径相对于包；用 subprocess 调用 Java 并检查退出码。",
+   "impact": {
+    "text": "",
+    "example": {
+     "input": "python main.py /abs/path/onto.owl sig",
+     "before": "AssertionError（把 OWL 文件当子句解析）",
+     "after": "正常运行，可在任意目录调用"
+    }
+   }
+  },
+  {
+   "id": "timeouts",
+   "group": "输入与输出",
+   "title": "超时处理",
+   "location": {
+    "original": "main.py:396-407、426-428",
+    "new": "gemo/pipeline.py · GeMoTimeout；gemo/cli.py（退出码 3）"
+   },
+   "error": "r-Res 超时返回 False 后，len(False) 先被执行而崩溃；其他超时直接 return，退出码为 0，上一次运行留下的 gmStar.owl 看起来像是本次结果。",
+   "severity": 3,
+   "fix": "超时抛出 GeMoTimeout，CLI 返回退出码 3 并且不写结果文件；--timeout 设定唯一的总时限，覆盖所有步骤（包括每次 Java 调用和 dm 的计算，Java 超时时子进程被终止）；去掉了原代码中各步骤固定的 600 秒限制（不设时限时也会在 600 秒后中断）。",
+   "impact": {
+    "text": "调用方（包括 Protégé 插件）能可靠地区分成功、超时与错误。",
+    "example": null
+   }
+  },
+  {
+   "id": "end-to-end",
+   "group": "新增功能与工程",
+   "title": "端到端程序与 Python API",
+   "location": {
+    "original": "main.py（仅限特定目录与相对路径）",
+    "new": "gemo/cli.py、gemo/api.py、gemo/__main__.py、根目录 main.py（兼容入口）"
+   },
+   "error": null,
+   "severity": null,
+   "fix": "gemo ONTOLOGY SIGNATURE [-o FILE] [--deductive-module FILE] [--general-module FILE] [--summary JSON] [--timeout S]；Python 中 compute_general_module(ontology, signature) 返回 GeMoResult。",
+   "impact": {
+    "text": "只给本体与签名的路径即可得到 gm*（以及可选的 dm 和 gm）。",
+    "example": null
+   }
+  },
+  {
+   "id": "package",
+   "group": "新增功能与工程",
+   "title": "整理为 Python 包",
+   "location": {
+    "original": "src/*.py、main.py",
+    "new": "gemo/ 包、pyproject.toml、requirements.txt"
+   },
+   "error": null,
+   "severity": null,
+   "fix": "src/ 改为 gemo/ 包（只移动与改名），pip install . 安装，jar 随包分发；print 改为 logging（-v 显示）；删除引用不存在的 test_LETHE.jar 的函数与其他无用代码。",
+   "impact": {
+    "text": "",
+    "example": null
+   }
+  },
+  {
+   "id": "protege",
+   "group": "新增功能与工程",
+   "title": "Protégé 插件",
+   "location": {
+    "original": "—",
+    "new": "protege-plugin/"
+   },
+   "error": null,
+   "severity": null,
+   "fix": "Protégé 5.6 视图与菜单：从类层次/属性中选择 Σ（输入的名字有歧义时提示而不猜测），运行 GeMo，结果可作为新本体打开或另存；只有退出码为 0、摘要状态为 ok 且请求的文件都存在时才显示结果；在启动前取消也有效；临时文件放在任务目录内，取消后一并删除；16 个单元测试（含对真实 GeMo 的端到端测试）。",
+   "impact": {
+    "text": "",
+    "example": null
+   }
+  },
+  {
+   "id": "tests",
+   "group": "新增功能与工程",
+   "title": "测试",
+   "location": {
+    "original": "—",
+    "new": "tests/run_suite.py、tests/oracle/GeMoOracle.java、tests/gen_random.py、tests/test_examples.py"
+   },
+   "error": null,
+   "severity": null,
+   "fix": "随机 ALC 本体生成器；HermiT 预言机检查可靠性（O ⊨ 结果）与抽样的 Σ-蕴涵，dm 另检查 dm ⊆ O，签名文件的读法与 GeMo 完全相同；pytest 覆盖论文 Example 1 与 Example 8。run_suite 在没有用例时报错，预言机的编译缓存按内容区分。",
+   "impact": {
+    "text": "",
+    "example": null
+   }
+  }
+ ]
+}
