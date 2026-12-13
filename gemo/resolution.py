@@ -493,17 +493,22 @@ class subH(Hypergraph_ont):
         stars = [self._forward_star[n] for n in t] + [self._backward_star[n] for n in h]
         if not stars:
             return touched  # top <= bot: deleteRedundantEdges handles it
-        for c in sorted(min(stars, key=len), key=_edge_order):
-            if c == e:
-                continue
+        # (the victims are collected first and only they are sorted: the deletion order does
+        # not matter, and sorting the whole star for every new clause would dominate)
+        victims = []
+        for c in min(stars, key=len):
+            if c != e:
+                tc, hc = self.literals(c)
+                if t <= tc and h <= hc:
+                    victims.append(c)
+        for c in sorted(victims, key=_edge_order):
             tc, hc = self.literals(c)
-            if t <= tc and h <= hc:
-                touched.update(tc)
-                touched.update(hc)
-                if removed is not None:
-                    removed.append(hc)
-                self.horn_coding.add_inferences([f"{self.type}:{e}"], f"{self.type}:{c}")
-                self.remove_hyperedge(c)
+            touched.update(tc)
+            touched.update(hc)
+            if removed is not None:
+                removed.append(hc)
+            self.horn_coding.add_inferences([f"{self.type}:{e}"], f"{self.type}:{c}")
+            self.remove_hyperedge(c)
         return touched
 
     # resolvent pairs examined exactly when the elimination cost of a name is computed; above
