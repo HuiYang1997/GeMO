@@ -3,11 +3,11 @@ import copy
 
 from .resolution_over_hypergraph import resolution
 from queue import Queue
-from .resolution import subH
+from .resolution import subH, _node_key
 from func_timeout import FunctionTimedOut
 from .horn_encoding import horn_encoding
 from .tools import log
-from .hypergraph_ont import OWL_THING, OWL_NOTHING
+from .hypergraph_ont import OWL_THING, OWL_NOTHING, minimal_sets, _edge_order
 import os
 import re
 import time
@@ -64,6 +64,31 @@ class traversalH(resolution):
         self.delete_redundant_conjunct()
         log('resulted numer of conjunction:', len(self.result_conjunctD))
         return True
+
+    def subsumption_minimal(self, edges):
+        """The clauses of edges not subsumed by another one of them (audit round 5): everything
+        below (role isolation, cl_Sigma(O), the main graph and the Horn answer literals) uses only
+        these. E.g. A <= bot subsumes A <= E r.W, which would otherwise make r a role with an
+        existential literal in cl_Sigma(O), whose role isolation can be exponential although its
+        conflicts are all redundant.
+
+        Exact: the kept clauses are equivalent to all of them. They keep the normal form that
+        the computation relies on (definers occur positively only in role literals Q r.D, at
+        most one literal per definer, acyclic parents): a subset can only lose occurrences; a
+        definer whose literal is lost occurs only negatively, can be read as empty, and its
+        clauses are deleted (delete_unreferenced_definers) or ignored (it has no literal in
+        cl_Sigma(O)). The selection of cl_Sigma(O) is not disturbed: a subsumer of a clause of
+        cl_Sigma(O) is in cl_Sigma(O) (its negative definers are among those of the clause).
+        dm only gets fewer clauses to trace."""
+        signed = {}
+        for e in edges:
+            # (literals as comparable keys: minimal_sets orders them)
+            signed[e] = frozenset([(0, _node_key(n)) for n in self.get_hyperedge_tail(e) if n != 0]
+                                  + [(1, _node_key(n)) for n in self.get_hyperedge_head(e) if n != -1])
+        keep = minimal_sets(signed, _edge_order)
+        if len(keep) < len(signed):
+            log("subsumed clauses of the star module:", len(signed) - len(keep))
+        return set(keep)
 
     def clear(self):
         # Rol_D_parents_all_not_in_Sig, for the current signature
@@ -349,6 +374,7 @@ class traversalH(resolution):
         available_edges_star = self.star_module(self.signature_r, self.signature_c)
         l_star = len(available_edges_star)
         log("star:", l_star)
+        available_edges_star = self.subsumption_minimal(available_edges_star)
 
         # roles outside the signature that occur in the star module (role literals Q r.D are
         # always positive, i.e. in the heads); D_Sigma(O) is computed for these roles
