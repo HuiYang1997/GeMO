@@ -106,10 +106,10 @@ class ChildProcesses:
             self._procs.discard(proc)
 
     def terminate(self):
-        with self._lock:
-            self._closed = True
-            procs = list(self._procs)
         with _Launching():   # a SIGTERM meanwhile is raised once all are stopped
+            with self._lock:
+                self._closed = True
+                procs = list(self._procs)
             for proc in procs:
                 _stop(proc)
 

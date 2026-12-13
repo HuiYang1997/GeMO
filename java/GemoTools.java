@@ -272,7 +272,26 @@ public class GemoTools {
             return true;
         }
 
-        static final Pattern LANG = Pattern.compile("[a-z0-9]+(-[a-z0-9]+)*");
+        /**
+         * Whether a language tag is read back as itself: lower-case letters and digits in
+         * non-empty subtags separated by single '-', i.e. [a-z0-9]+(-[a-z0-9]+)*, checked by one
+         * scan (a regular expression with a repeated group recurses once per subtag in
+         * java.util.regex and overflows the stack on long tags).
+         */
+        static boolean readsBack(String lang) {
+            boolean subtag = false;   // inside a subtag (after at least one character of it)
+            for (int i = 0; i < lang.length(); i++) {
+                char c = lang.charAt(i);
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                    subtag = true;
+                } else if (c == '-' && subtag) {
+                    subtag = false;
+                } else {
+                    return false;
+                }
+            }
+            return subtag;
+        }
 
         /**
          * A literal "lex"@lang is read with the language tag in lower case, and "lex"^^rdf:langString
@@ -282,7 +301,7 @@ public class GemoTools {
          */
         @Override public void visit(OWLLiteral lit) {
             if (!lit.getDatatype().getIRI().equals(OWL2Datatype.RDF_LANG_STRING.getIRI())
-                    || LANG.matcher(lit.getLang()).matches()) {
+                    || readsBack(lit.getLang())) {
                 super.visit(lit);
                 return;
             }
@@ -445,9 +464,11 @@ public class GemoTools {
 
     /**
      * The local file of an ontology document, as the OWL API reads it (through java.net.URL):
-     * file URLs without a host or with the host localhost or ~ (see the JDK's file URL handler,
-     * which decodes the path), and the jar file of a jar: URL (as the JDK's JarURLConnection
-     * finds it: up to the first !/). null: not a local file (http, ...).
+     * file URLs without a host or with the host localhost or ~ (the JDK's file URL handler opens
+     * the decoded path, without query or fragment), and the archive of a jar: URL whose archive
+     * URL (up to the first !/) is such a file URL (the JDK's jar loader, URLJarFile, opens the
+     * decoded URL.getFile() of the archive URL: path and query, e.g. the file "a.jar?x" for
+     * jar:file:/a.jar?x!/o.owl). null: not a local file (http, ...).
      * IllegalArgumentException: a document that may be a local file whose path is not known (a
      * file URL with another host, which is a network path on some systems, or a malformed URL).
      */
@@ -457,12 +478,24 @@ public class GemoTools {
             throw new IllegalArgumentException("no scheme");
         }
         if (scheme.equalsIgnoreCase("jar")) {
+            java.net.URL archive;
             try {
                 java.net.URLConnection c = new java.net.URL(doc.toString()).openConnection();   // not connected yet
-                return localFile(IRI.create(((java.net.JarURLConnection) c).getJarFileURL().toString()));
+                archive = ((java.net.JarURLConnection) c).getJarFileURL();
             } catch (java.io.IOException | ClassCastException | IllegalArgumentException e) {
                 throw new IllegalArgumentException("jar URL: " + e);
             }
+            if (!archive.getProtocol().equalsIgnoreCase("file")) {   // downloaded by the JDK through its URL
+                return localFile(IRI.create(archive.toString()));
+            }
+            String host = archive.getHost();
+            if (host != null && !host.isEmpty() && !host.equalsIgnoreCase("localhost") && !host.equals("~")) {
+                throw new IllegalArgumentException("jar URL of an archive with the host " + host);
+            }
+            if (archive.getFile().isEmpty()) {
+                throw new IllegalArgumentException("jar URL without an archive path");
+            }
+            return new File(percentDecode(archive.getFile())).getAbsoluteFile();
         }
         if (!scheme.equalsIgnoreCase("file")) {
             return null;
@@ -483,12 +516,101 @@ public class GemoTools {
     }
 
     /**
+     * The JDK's decoding of the path of a file URL (sun.net.www.ParseUtil.decode): every run of
+     * %XX escapes is UTF-8, other characters stay as they are; IllegalArgumentException if
+     * malformed (the JDK fails too, or reads another file).
+     */
+    static String percentDecode(String s) {
+        if (s.indexOf('%') < 0) {
+            return s;
+        }
+        StringBuilder out = new StringBuilder(s.length());
+        int i = 0;
+        while (i < s.length()) {
+            if (s.charAt(i) != '%') {
+                out.append(s.charAt(i++));
+                continue;
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            while (i < s.length() && s.charAt(i) == '%') {
+                if (i + 2 >= s.length()) {
+                    throw new IllegalArgumentException("malformed escape in " + s);
+                }
+                int hi = Character.digit(s.charAt(i + 1), 16), lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) {
+                    throw new IllegalArgumentException("malformed escape in " + s);
+                }
+                bytes.write(hi * 16 + lo);
+                i += 3;
+            }
+            try {
+                out.append(StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())));
+            } catch (java.nio.charset.CharacterCodingException e) {
+                throw new IllegalArgumentException("malformed escape in " + s);
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Identity (see {@link #identity}) of the local file of a document now: NOT_LOCAL if it is
+     * not a local file, UNKNOWN_PATH if it may be one whose path is not known, NO_IDENTITY if the
+     * file has no identity (missing, or no unix view).
+     */
+    static String documentIdentity(IRI doc) {
+        try {
+            File f = localFile(doc);
+            if (f == null) {
+                return NOT_LOCAL;
+            }
+            String id = identity(f);
+            return id == null ? NO_IDENTITY : id;
+        } catch (IllegalArgumentException e) {
+            return UNKNOWN_PATH;
+        }
+    }
+
+    static final String NOT_LOCAL = "not local", UNKNOWN_PATH = "unknown path", NO_IDENTITY = "no identity";
+
+    /**
+     * The identities of the local files of the documents that the OWL API loads, taken when it
+     * starts and when it finishes loading each one (a loader listener): {before, after} per
+     * document IRI. If both are the same identity, that is the file read (it was replaced
+     * neither before it was opened nor while it was read).
+     */
+    static final Map<IRI, String[]> LOADED = Collections.synchronizedMap(new HashMap<>());
+
+    static void recordLoading(OWLOntologyManager man) {
+        man.addOntologyLoaderListener(new org.semanticweb.owlapi.model.OWLOntologyLoaderListener() {
+            static final long serialVersionUID = 1L;
+
+            @Override
+            public void startedLoadingOntology(LoadingStartedEvent e) {
+                LOADED.put(e.getDocumentIRI(), new String[] {documentIdentity(e.getDocumentIRI()), null});
+            }
+
+            @Override
+            public void finishedLoadingOntology(LoadingFinishedEvent e) {
+                String[] ids = LOADED.get(e.getDocumentIRI());
+                if (ids != null) {
+                    ids[1] = documentIdentity(e.getDocumentIRI());
+                }
+            }
+        });
+    }
+
+    /**
      * The targets of HTTP redirects to other protocols (file:, jar:, ...): the OWL API follows such
      * a redirect itself (by opening the Location URL), while the manager records the document
      * under its original http(s) IRI. Every http and https connection of the JVM goes through
-     * {@link Redirects#install}, which records them here.
+     * {@link Redirects#install}, which records them here, with the identity of the target's local
+     * file at the time of the redirect, i.e. before the OWL API opens it (see
+     * {@link #documentIdentity}).
      */
-    static final Set<IRI> REDIRECT_TARGETS = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+    static final Map<IRI, String> REDIRECT_TARGETS = Collections.synchronizedMap(new java.util.LinkedHashMap<>());
 
     static class Redirects implements java.net.URLStreamHandlerFactory {
         final Map<String, java.net.URL> defaults = new HashMap<>();   // URLs with the JDK's handlers
@@ -548,7 +670,8 @@ public class GemoTools {
                     java.net.URL target = new java.net.URL(c.getURL(), location);
                     String p = target.getProtocol().toLowerCase(java.util.Locale.ROOT);
                     if (!p.equals("http") && !p.equals("https")) {
-                        REDIRECT_TARGETS.add(IRI.create(target.toString()));
+                        IRI t = IRI.create(target.toString());
+                        REDIRECT_TARGETS.putIfAbsent(t, documentIdentity(t));
                     }
                 }
             } catch (java.io.IOException e) {
@@ -667,6 +790,7 @@ public class GemoTools {
         outDir.mkdirs();
         boolean recording = Redirects.install();
         OWLOntologyManager man = OWLManager.createOWLOntologyManager();
+        recordLoading(man);
         // the root document read is the file GeMo checked (Python compares the identity "R"): the
         // same before and after reading it
         String before = identity(ontology);
@@ -678,20 +802,26 @@ public class GemoTools {
 
         // the documents of the imports closure, at once (GeMo reads this file even if the run is
         // stopped later): "R TAB dev TAB inode" of the root document as read (if known), "F TAB
-        // hex(path) [TAB dev TAB inode]" for a local file, "U TAB hex(document IRI)" for a document
-        // that may be a local file whose path is not known, and last "E TAB number of lines
-        // before" (a file without it is incomplete)
+        // hex(path) [TAB dev TAB inode]" for a local file, with the identity of the file that was
+        // read (taken when the OWL API started and finished loading it, see recordLoading; the
+        // same at both times, else the document was replaced while it was read: an error),
+        // "U TAB hex(document IRI)" for a document that may be a local file whose path is not
+        // known, and last "E TAB number of lines before" (a file without it is incomplete)
         File documents = new File(outDir, "documents.txt");
         File partial = new File(outDir, "documents.tmp");
-        Set<IRI> docs = new java.util.LinkedHashSet<>();
+        Map<IRI, String[]> docs = new java.util.LinkedHashMap<>();   // document IRI -> {before, after}
         for (OWLOntology o : ont.getImportsClosure()) {
             IRI doc = man.getOntologyDocumentIRI(o);
             if (doc != null) {
-                docs.add(doc);
+                String[] ids = LOADED.get(doc);
+                // (not loaded through the manager's loader: its file is not known as read)
+                docs.put(doc, ids != null ? ids.clone() : new String[] {NO_IDENTITY, NO_IDENTITY});
             }
         }
-        synchronized (REDIRECT_TARGETS) {
-            docs.addAll(REDIRECT_TARGETS);
+        synchronized (REDIRECT_TARGETS) {   // opened after the redirect, read by now
+            for (Map.Entry<IRI, String> t : REDIRECT_TARGETS.entrySet()) {
+                docs.putIfAbsent(t.getKey(), new String[] {t.getValue(), documentIdentity(t.getKey())});
+            }
         }
         try (Lines w = new Lines(partial)) {
             int n = 0;
@@ -699,24 +829,34 @@ public class GemoTools {
                 w.println("R\t" + before);
                 n++;
             }
-            for (IRI doc : docs) {
+            for (Map.Entry<IRI, String[]> d : docs.entrySet()) {
+                IRI doc = d.getKey();
                 String scheme = String.valueOf(doc.getScheme()).toLowerCase(java.util.Locale.ROOT);
                 if (!recording && (scheme.equals("http") || scheme.equals("https"))) {
                     w.println("U\t" + hex(doc.toString()));   // may have been redirected to a local file
                     n++;
                     continue;
                 }
+                File f;
                 try {
-                    File f = localFile(doc);
-                    if (f != null) {
-                        String id = identity(f);
-                        w.println("F\t" + hex(f.getPath()) + (id != null ? "\t" + id : ""));
-                        n++;
-                    }
+                    f = localFile(doc);
                 } catch (IllegalArgumentException e) {
                     w.println("U\t" + hex(doc.toString()));
                     n++;
+                    continue;
                 }
+                if (f == null) {
+                    continue;
+                }
+                String opened = d.getValue()[0], read = d.getValue()[1];
+                if (!opened.equals(read)) {
+                    throw new IllegalStateException("the document " + f + " of the imports closure was replaced while it was read");
+                }
+                boolean known = !opened.equals(NO_IDENTITY) && !opened.equals(NOT_LOCAL) && !opened.equals(UNKNOWN_PATH);
+                // without an identity (no unix view, or no file there when it was read) GeMo
+                // does not count the list as complete on POSIX systems
+                w.println("F\t" + hex(f.getPath()) + (known ? "\t" + opened : ""));
+                n++;
             }
             w.println("E\t" + n);
         }

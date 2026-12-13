@@ -53,7 +53,9 @@ gemo examples/test.owl examples/sig_test -o -
 
 Options: `--general-module FILE` (gm), `--timeout SECONDS` (one limit for the whole run,
 including every Java call and writing the results: a destination that cannot take them in time,
-e.g. a named pipe without a reader, makes the run a time-out), `--keep-workspace DIR` (keep the intermediate files, in a new
+e.g. a named pipe without a reader, makes the run a time-out; a finite number >= 0, 0 = no
+limit; with a limit, a diagnostic that the standard error cannot take in time, e.g. a full
+pipe, is dropped), `--keep-workspace DIR` (keep the intermediate files, in a new
 subdirectory `run-*` of DIR; by default every run uses a private temporary directory that is
 removed at the end), `-v` (algorithm trace on stderr). Exit code: 0 ok, 3 time-out, 1 error,
 2 usage error.
@@ -84,8 +86,14 @@ located), an existing regular file is not overwritten: the summary (and the resu
 only to new files or the standard output (unless it is a non-empty regular file, e.g. `>>`
 appending to a file). The input files stay protected by their identity when they were read,
 also if they are moved meanwhile, and an imported document that the OWL API reached through an
-HTTP redirect to a local file counts as well. No output may be the file of the standard error
-(where the diagnostics go). Nothing is written once the time limit is reached; a summary
+HTTP redirect to a local file counts as well; the identity of an imported file is the one of the
+file that the OWL API read (taken when it started and finished reading it), and the signature
+file is read once, into the run's directory. No output may be the file of the standard error
+(where the diagnostics go), and the standard error may not be an input file (`2>>O.owl`: the
+run stops with exit code 2, or 1 if it is an imported document, without writing to it; while a
+regular file is the standard error, the diagnostics are held back until the documents of the
+input are known). If writing a result fails, the result files created by the run that were not
+completely written are removed. Nothing is written once the time limit is reached; a summary
 (e.g. of the time-out) gets a few more seconds. A summary that cannot be written makes the exit
 code 1. Input file names must be UTF-8 (and, outside a UTF-8 locale, ASCII): the Java tools
 must open exactly the file that GeMo checked, and the ontology file read is checked to be that

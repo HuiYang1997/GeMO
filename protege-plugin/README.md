@@ -54,7 +54,9 @@ Restart Protégé after copying the jar.
    The signature may be empty: the module then preserves only the inconsistency of the ontology
    (`owl:Thing SubClassOf owl:Nothing`), if it is inconsistent.
 4. Click **Compute general module**. The *Log* tab shows GeMo's output, and **Cancel** stops the run. When the run
-   ends, the *gm\**, *dm* and *gm* tabs show the results.
+   ends, the *gm\**, *dm* and *gm* tabs show the results. **Save as...** never writes a result over the
+   document of an open ontology or of an import of the input (the same file under any name, hard and
+   symbolic links included), and asks before it replaces another existing file.
 
 The plugin sends GeMo the logical axioms of the imports closure exactly as they are, with their
 annotations, so the axioms of dm are axioms of the active ontology (or its imports), annotations

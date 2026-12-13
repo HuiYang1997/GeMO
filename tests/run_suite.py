@@ -96,8 +96,10 @@ def loaded_gemo():
 def run_group(cmd, timeout, **kw):
     """Run cmd in a process group (session) of its own; (exit code, stdout, stderr), or
     (None, ...) after the time-out, once every process of the group is stopped: SIGTERM (GeMo
-    then stops its JVMs itself), SIGKILL to what is left after a grace period. (subprocess.run
-    would kill the GeMo process only, leaving its JVMs running.)"""
+    then stops its JVMs itself), SIGKILL to what is left after a grace period. On Windows the
+    whole process tree is killed at once, while its root is still alive (taskkill /T finds the
+    descendants through it; terminating the root alone would leave its JVMs running).
+    (subprocess.run would kill the GeMo process only, leaving its JVMs running.)"""
     import signal
     posix = os.name == "posix"
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=posix, **kw)
@@ -107,24 +109,26 @@ def run_group(cmd, timeout, **kw):
     except subprocess.TimeoutExpired:
         pass
 
-    def kill(sig):
+    if not posix:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
         try:
-            if posix:
-                os.killpg(p.pid, sig)
-            elif sig == signal.SIGTERM:
-                p.terminate()
-            else:   # Windows: the whole tree
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
-        except (ProcessLookupError, PermissionError, OSError):
+            p.kill()   # (if taskkill could not)
+        except OSError:
             pass
+    else:
+        def kill(sig):
+            try:
+                os.killpg(p.pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
-    kill(signal.SIGTERM)
-    try:
-        p.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
-    kill(getattr(signal, "SIGKILL", signal.SIGTERM))   # JVMs that outlived GeMo, or GeMo itself
+        kill(signal.SIGTERM)
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        kill(signal.SIGKILL)   # JVMs that outlived GeMo, or GeMo itself
     try:
         out, err = p.communicate(timeout=10)
     except subprocess.TimeoutExpired:
@@ -132,10 +136,26 @@ def run_group(cmd, timeout, **kw):
     return None, out, err
 
 
+def work_dir(name):
+    """A new directory for the files of a case: its name holds at most 40 characters of the case
+    name and a hash of it (a long case name does not exceed the file name limit)."""
+    import hashlib
+    digest = hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:10]
+    return tempfile.mkdtemp(prefix=f"gemo-suite-{name[:40]}-{digest}-")
+
+
+def run_case_safely(owl, args, classes):
+    """run_case; an exception (e.g. the case files cannot be read) is the case's result."""
+    try:
+        return run_case(owl, args, classes)
+    except Exception as e:
+        return {"case": os.path.splitext(os.path.basename(owl))[0], "status": f"error {type(e).__name__}: {e}"}
+
+
 def run_case(owl, args, classes):
     name = os.path.splitext(os.path.basename(owl))[0]
     sig = os.path.splitext(owl)[0] + ".sig"
-    work = tempfile.mkdtemp(prefix=f"gemo-suite-{name}-")
+    work = work_dir(name)
     gm = os.path.join(work, "gmStar.owl")
     dm = os.path.join(work, "dm.owl")
     gm_plain = os.path.join(work, "gm.owl")
@@ -227,6 +247,23 @@ def case_files(case_dir):
     return [o for o in owls if o not in unpaired], unpaired
 
 
+def case_directory(path):
+    """The case directory path, resolved through the file system ("link/../x" is x next to the
+    link's target); the path as given must name an existing directory (os.path.realpath alone
+    is not strict: missing/../cases would become cases), and the resolved path the same one.
+    Exits with a message if not."""
+    try:
+        st = os.stat(path)
+        real = os.path.realpath(path)
+        st_real = os.stat(real)
+    except OSError as e:
+        sys.exit(f"run_suite: no such case directory: {path} ({e.strerror})")
+    import stat as stat_
+    if not stat_.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (st_real.st_dev, st_real.st_ino):
+        sys.exit(f"run_suite: no such case directory: {path}")
+    return real
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cases", nargs="?")
@@ -242,15 +279,17 @@ def main():
     ap.add_argument("--out")
     args = ap.parse_args()
 
-    # resolved through the filesystem: "link/../x" is x next to the link's target
-    case_dir = os.path.realpath(args.cases) if args.cases else None
-    generated_dir = None
+    case_dir = generated_dir = None
+    if args.cases:
+        if args.generate and not os.path.lexists(args.cases):
+            os.makedirs(args.cases)
+        case_dir = case_directory(args.cases)
     args.gemo_path = loaded_gemo()
     if os.path.realpath(args.gemo_path) != os.path.realpath(os.path.join(ROOT, "gemo")):
         sys.exit(f"run_suite: the GeMo subprocess imports {args.gemo_path}, not {ROOT}/gemo")
     print(f"gemo: {args.gemo_path}", flush=True)
     if args.generate:
-        if not case_dir:
+        if not args.cases:
             case_dir = generated_dir = tempfile.mkdtemp(prefix="gemo-cases-")
         gen = [sys.executable, os.path.join(HERE, "gen_random.py"), case_dir, str(args.generate), str(args.seed)]
         if args.short_names:
@@ -269,7 +308,7 @@ def main():
 
     results = []
     with cf.ThreadPoolExecutor(args.jobs) as ex:
-        for rec in ex.map(lambda o: run_case(o, args, classes), owls):
+        for rec in ex.map(lambda o: run_case_safely(o, args, classes), owls):
             results.append(rec)
             if rec["status"] != "ok":
                 print(json.dumps(rec)[:1500], flush=True)

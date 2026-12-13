@@ -38,6 +38,7 @@ import javax.swing.SwingWorker;
 import org.gemo.protege.core.EntityLookup;
 import org.gemo.protege.core.GemoJob;
 import org.gemo.protege.core.GemoSettings;
+import org.gemo.protege.core.SafeSave;
 import org.gemo.protege.core.SignatureFile;
 import org.protege.editor.core.prefs.Preferences;
 import org.protege.editor.core.prefs.PreferencesManager;
@@ -356,6 +357,9 @@ public final class GemoPanel extends JPanel {
         // the ontology as it is now, copied on the event dispatch thread (where Protégé edits it):
         // the background export must not see edits made while it runs
         List<OWLAxiom> axioms = GemoJob.snapshot(ont);
+        // the local documents of the input, with their identities now: "Save as..." never writes
+        // a result over one of them
+        sourceDocuments = SafeSave.documents(mm().getOWLOntologyManager(), ont.getImportsClosure());
         savePreferences();
         log.setText("");
         gmStarTab.clear();
@@ -373,6 +377,9 @@ public final class GemoPanel extends JPanel {
         worker = new Worker(axioms, s, list(concepts), list(roles));
         worker.execute();
     }
+
+    /** The local documents of the input of the last run (see SafeSave). */
+    private List<SafeSave.Document> sourceDocuments = new ArrayList<>();
 
     private void cancel() {
         if (worker != null && !worker.isDone()) {
@@ -524,12 +531,27 @@ public final class GemoPanel extends JPanel {
             }
             JFileChooser fc = new JFileChooser();
             fc.setSelectedFile(new java.io.File(name.replace("*", "Star") + ".owl"));
-            if (fc.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
-                try {
-                    Files.write(fc.getSelectedFile().toPath(), content.getBytes(StandardCharsets.UTF_8));
-                } catch (Exception e) {
-                    message("Could not save: " + e.getMessage());
-                }
+            if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+                return;
+            }
+            Path target = fc.getSelectedFile().toPath();
+            // the documents of the input of the run and of every ontology open in Protégé
+            List<SafeSave.Document> docs = new ArrayList<>(sourceDocuments);
+            docs.addAll(SafeSave.documents(mm().getOWLOntologyManager(), mm().getOntologies()));
+            SafeSave.Document source = SafeSave.sourceDocument(target, docs);
+            if (source != null) {
+                message("Not saved: " + target + " is the document " + source.path
+                        + " of an open ontology (or of the input of GeMo). Choose another file.");
+                return;
+            }
+            if (SafeSave.exists(target) && JOptionPane.showConfirmDialog(this, target + " exists. Replace it?",
+                    "GeMo", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION) {
+                return;
+            }
+            try {
+                SafeSave.write(target, content.getBytes(StandardCharsets.UTF_8), docs);
+            } catch (Exception e) {
+                message("Could not save: " + e.getMessage());
             }
         }
 

@@ -4,6 +4,7 @@
     result = compute_general_module("examples/test.owl", "examples/sig_test")
     print(result.gm_star)          # OWL functional syntax of gm*_Sigma(O)
 """
+import math
 import os
 import re
 import shutil
@@ -13,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from .hypergraph_ont import CLAUSES_JAR, ChildProcesses, JavaTimeout, remaining, run_java
+from .hypergraph_ont import CLAUSES_JAR, ChildProcesses, JavaTimeout, _Launching, remaining, run_java
 from .tools import LOGGER
 
 
@@ -159,6 +160,10 @@ def read_documents(workspace):
                     documents.append(_unhex(fields[1]))
                     if len(fields) == 4:
                         identities.add(_file_id(fields[2], fields[3]))
+                    elif os.name != "nt":
+                        # the file read has no known identity (it was not there when the OWL
+                        # API read the document): it cannot be protected if it is moved
+                        complete = False
                 else:   # a document that may be a local file, at an unknown path
                     complete = False
                     LOGGER.warning("cannot locate the document %s of the imports closure", _unhex(fields[1]))
@@ -203,6 +208,36 @@ def resolve_input(path):
     return real, (st_real.st_dev, st_real.st_ino)
 
 
+def _capture(path, identity, directory, name):
+    """A copy, in the run's directory, of the input file path, read through one open descriptor
+    whose file must be the one checked (identity): the run reads only the copy (GemoTools and
+    the signature reader alike), so a replacement of the file during the run changes nothing,
+    and the identity protected from the outputs is that of the file whose bytes were read."""
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        if (st.st_dev, st.st_ino) != tuple(identity):
+            raise RuntimeError(f"the file {path} was replaced before it was read")
+        data = f.read()
+    copy = os.path.join(directory, name)
+    with open(copy, "wb") as out:
+        out.write(data)
+    return copy
+
+
+def check_timeout(timeout):
+    """The time limit in seconds as a float, or None for no limit (None or 0); ValueError unless
+    it is a finite number >= 0 (nan would never be reached)."""
+    if timeout is None:
+        return None
+    try:
+        value = float(timeout)
+    except (TypeError, ValueError):
+        raise ValueError(f"timeout must be a number of seconds, not {timeout!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"timeout must be a finite number of seconds >= 0 (0: no limit), not {timeout!r}")
+    return value or None
+
+
 _IRI_TOKEN = re.compile(r"<([^<>]*)>")
 
 
@@ -231,6 +266,7 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
     from .deductive import deductive_module_axioms
 
     start = time.time()
+    timeout = check_timeout(timeout)
     # resolve the paths once, through the file system, and use only the resolved paths
     # (os.path.abspath is lexical and can name another file); GemoTools must then read exactly
     # the ontology file checked here (same identity)
@@ -258,7 +294,9 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
             workspace = os.path.realpath(workspace)
             os.makedirs(workspace, exist_ok=True)
             run_dir = tempfile.mkdtemp(prefix="run-", dir=workspace)
-        snapshot = take_snapshot(ontology_path, signature_path, run_dir, timeout=remaining(deadline))
+        # the signature is read once, into the run directory, and only that copy is used
+        signature_copy = _capture(signature_path, signature_id, run_dir, "input.sig")
+        snapshot = take_snapshot(ontology_path, signature_copy, run_dir, timeout=remaining(deadline))
         result.input_documents = sorted(set(snapshot.documents) | {ontology_path})
         result.input_documents_complete = snapshot.documents_complete
         result.input_identities = sorted(set(result.input_identities) | snapshot.identities)
@@ -274,7 +312,7 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         h.trace_deductive_module = deductive_module
         aliases = {typed_name: alias for alias, typed_name in snapshot.aliases.items()}
         result.ignored_signature_names = timed(lambda: h.load_signature(
-            signature_path, snapshot.classes, snapshot.roles, aliases))
+            signature_copy, snapshot.classes, snapshot.roles, aliases))
 
         p_star = os.path.join(run_dir, "gmStar.owl")
         p_gm = os.path.join(run_dir, "gm.owl") if general_module else None
@@ -301,23 +339,26 @@ def compute_general_module(ontology_path, signature_path, *, deductive_module=Tr
         result.status, result.message = "error", f"{type(e).__name__}: {e}"
         return result
     finally:
-        try:
-            # no Java process of this run may outlive it (time-out, SIGTERM, error)
-            children.terminate()
-            ChildProcesses.set_current(previous)
-            if run_dir and not result.input_documents:
-                # stopped before the snapshot was read: the documents, if the snapshot got that far
-                documents, complete, identities, _ = read_documents(run_dir)
-                if documents:
-                    result.input_documents = sorted(set(documents) | {ontology_path})
-                    result.input_documents_complete = complete
-                    result.input_identities = sorted(set(result.input_identities) | identities)
-            result.time_seconds = time.time() - start
-        finally:
-            if run_dir and not keep_workspace:
-                shutil.rmtree(run_dir, ignore_errors=True)
-            elif run_dir:
-                result.workspace = run_dir
+        # the whole clean-up with SIGTERM deferred (in the main thread): a SystemExit raised in it
+        # would skip the rest; it is raised once the clean-up is complete
+        with _Launching():
+            try:
+                # no Java process of this run may outlive it (time-out, SIGTERM, error)
+                children.terminate()
+                ChildProcesses.set_current(previous)
+                if run_dir and not result.input_documents:
+                    # stopped before the snapshot was read: the documents, if the snapshot got that far
+                    documents, complete, identities, _ = read_documents(run_dir)
+                    if documents:
+                        result.input_documents = sorted(set(documents) | {ontology_path})
+                        result.input_documents_complete = complete
+                        result.input_identities = sorted(set(result.input_identities) | identities)
+                result.time_seconds = time.time() - start
+            finally:
+                if run_dir and not keep_workspace:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                elif run_dir:
+                    result.workspace = run_dir
 
 
 def _read(path):

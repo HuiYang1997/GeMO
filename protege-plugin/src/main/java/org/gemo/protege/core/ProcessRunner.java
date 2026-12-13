@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -40,6 +41,7 @@ public final class ProcessRunner {
     private final Map<String, String> extraEnv;
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private volatile Process process;
+    private volatile Thread killer;   // the thread of cancel() that stops the process tree
 
     public ProcessRunner(List<String> command, Path workingDir, Map<String, String> extraEnv) {
         this.command = new ArrayList<>(command);
@@ -84,6 +86,11 @@ public final class ProcessRunner {
                 p.waitFor();
             }
             pump.join(5000);
+            // a cancelled run returns once the whole tree is stopped (its files are then removed)
+            Thread k = killer;
+            if (k != null) {
+                k.join();
+            }
         } catch (InterruptedException e) {
             cancel();
             throw e;
@@ -91,12 +98,13 @@ public final class ProcessRunner {
         return new Result(p.exitValue(), cancelled.get(), timedOut);
     }
 
-    public void cancel() {
+    public synchronized void cancel() {
         cancelled.set(true);
         Process p = process;
-        if (p != null) {
+        if (p != null && killer == null) {
             Thread t = new Thread(() -> killTree(p), "gemo-cancel");
             t.setDaemon(true);
+            killer = t;
             t.start();
         }
     }
@@ -105,20 +113,71 @@ public final class ProcessRunner {
         return cancelled.get();
     }
 
-    private static void killTree(Process p) {
-        List<ProcessHandle> handles = p.descendants().collect(Collectors.toList());
-        handles.add(p.toHandle());
+    /**
+     * Stops the process and all its descendants. Process.descendants() is a snapshot, and a
+     * process may start children while the tree is being stopped (e.g. a wrapper script starting
+     * the interpreter, or a process that ignores SIGTERM); a child whose parent has died is no
+     * longer found as a descendant of the root. So the descendants are stopped first, round after
+     * round while the root lives (a process started meanwhile is found in the next round); then
+     * the root is asked to stop, and finally forced together with the descendants it has started
+     * in the meantime, found just before. (Only a process that starts a child at the very moment
+     * it is killed can escape; a process group or job object, which Java cannot create, would
+     * be needed for that.)
+     */
+    static void killTree(Process p) {
+        ProcessHandle root = p.toHandle();
+        for (int round = 0; round < 50 && root.isAlive(); round++) {
+            List<ProcessHandle> alive = liveDescendants(root);
+            if (alive.isEmpty()) {
+                break;
+            }
+            stop(alive);
+        }
+        root.destroy();
+        try {
+            root.onExit().get(1500, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException e) {
+            // forced below
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        List<ProcessHandle> last = liveDescendants(root);
+        root.destroyForcibly();
+        stop(last);
+        try {
+            root.onExit().get(1500, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            // not reaped in time
+        }
+    }
+
+    private static List<ProcessHandle> liveDescendants(ProcessHandle h) {
+        return h.descendants().filter(ProcessHandle::isAlive).collect(Collectors.toList());
+    }
+
+    /** destroy(), up to 1.5 s for the processes to exit, then destroyForcibly() what is left. */
+    private static void stop(List<ProcessHandle> handles) {
         for (ProcessHandle h : handles) {
             h.destroy();
         }
         try {
-            Thread.sleep(1500);
+            CompletableFuture.allOf(handles.stream().map(ProcessHandle::onExit).toArray(CompletableFuture[]::new))
+                    .get(1500, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException e) {
+            // forced below
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         for (ProcessHandle h : handles) {
             if (h.isAlive()) {
                 h.destroyForcibly();
+            }
+        }
+        for (ProcessHandle h : handles) {
+            try {
+                h.onExit().get(1500, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                // not reaped in time
             }
         }
     }
