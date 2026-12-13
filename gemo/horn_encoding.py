@@ -94,7 +94,10 @@ class horn_encoding(object):
         for con in self.clauses:
             if con not in reachable:
                 continue
-            for pre in self.clauses[con]:
+            # premise sets in a fixed order: the index of an inference breaks ties between
+            # proofs of equal cost, and the iteration order of a set of strings changes from
+            # run to run (hash randomisation), which made dm differ between runs (audit round 7)
+            for pre in sorted(self.clauses[con], key=sorted):
                 need = {n for n in pre if n not in literals}
                 if not need <= reachable:  # a premise that is never derived
                     continue
