@@ -142,12 +142,15 @@ orders to record derivations and choose between equally cheap proofs. It limits 
 by the amount of work done. For example, each clause-subsumption pass has a budget of
 50 million steps (`SUBSUMPTION_WORK_LIMIT`). GeMo never re-executes the interpreter. The only
 time limit on the computation is the user's `--timeout` (`timeout` in the Python API). A run
-that reaches it fails. Successful runs give byte-identical gm*, gm and dm (command line,
-Python API and plugin alike) with one exception. When the OWL API repairs an axiom while
-parsing (e.g. `DisjointClasses(A A)`, read as `DisjointClasses(A owl:Thing)`), it annotates
-the repaired axiom with a comment that contains the time of parsing. If the axiom is selected
-for dm, GeMo copies it as the OWL API read it, with that annotation, so its time stamp can
-differ between runs.
+that reaches it fails. For the same input on the same Java version, successful runs give
+byte-identical gm*, gm and dm (command line, Python API and plugin alike) with one exception.
+When the OWL API repairs an axiom while parsing (e.g. `DisjointClasses(A A)`, read as
+`DisjointClasses(A owl:Thing)`), it annotates the repaired axiom with a comment that contains
+the time of parsing. If the axiom is selected for dm, GeMo copies it as the OWL API read it,
+with that annotation, so its time stamp can differ between runs. On different JDKs the bundled
+clausifier (`Ont2clauses.jar`) can order clauses and number definers differently. For example,
+in hard40 case 1 of the test suite, dm has 2 axioms on JDK 17 and 3 on JDK 21. Both are
+correct deductive modules.
 
 ### Python API
 
