@@ -1,5 +1,5 @@
 """Fold the round-9 audit fixes into docs/changes.json (idempotent: reruns the round-8 script first)."""
-import json, os, runpy
+import json, os, re, runpy
 HERE = os.path.dirname(os.path.abspath(__file__))
 runpy.run_path(os.path.join(HERE, "round8_changes.py"))
 P = os.path.join(HERE, "changes.json")
@@ -174,6 +174,7 @@ upd("paths-workspace",
 
 upd("reproducible-dm",
     new=C["reproducible-dm"]["location"]["new"] + "，README.md · Reproducibility",
+    fix=re.sub(r"（[0-9a-f]{7}）", "", C["reproducible-dm"]["fix"]),
     append_fix=("第九轮：在相同快照上复核 hard40/case1。修改前后，dm 在 JDK 17 上均含 2 条公理，在 JDK 21 上均含 3 条。"
                 "两者都是正确的演绎模块。随附的 Ont2clauses.jar 在不同 JDK 上对子句的排序和定义符的编号可能不同。"),
     text=C["reproducible-dm"]["impact"]["text"].replace("逐字节复现只有一个例外。", "同一输入在同一 Java 版本上逐字节复现，只有一个例外。"))
@@ -188,9 +189,9 @@ s["figures"][2]["value"] = str(len(d["changes"]) - len(fixed))
 s["lead"] = s["lead"].replace("八轮审计和修复", "九轮审计和修复")
 s["footer"][0] = (s["footer"][0]
                   .replace("第八轮后用 tests/run_suite.py --dm --gm",
-                           "第九轮合并后（main 215d1ed），用 tests/run_suite.py --dm --gm --jobs 1")
+                           "第九轮后用 tests/run_suite.py --dm --gm --jobs 1")
                   .replace("匿名个体和导入。",
-                           "匿名个体和导入。各组的 GeMo 累计耗时（m8 → 合并后）为 setA 181.3 → 169.6 s、"
+                           "匿名个体和导入。各组的 GeMo 累计耗时（第八轮后 → 第九轮后）为 setA 181.3 → 169.6 s、"
                            "setB 171.8 → 164.2 s、hard40 71.9 → 67.4 s、hard_new 74.2 → 71.0 s。"
                            "两组新生成的随机用例也全部通过（--generate 60 --seed 9911 为 60/60，"
                            "--generate 40 --seed 9912 --hard 为 40/40）。")
